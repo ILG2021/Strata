@@ -2,7 +2,7 @@
 
 The app's host starts every Control program with STRATA_EGRESS:
 
-* ``allowlist``: an explicit download step reaches GitHub and Hugging Face (and the hosts they redirect files to), over https, and
+* ``allowlist``: an explicit download step reaches Hugging Face (and the hosts it redirects files to), over https, and
   nothing else. A program that may not acquire (STRATA_NO_ACQUIRE, every start and every serve) reaches this computer only.
 * ``offline``: this computer only, whatever the step is (Settings > Privacy > Offline mode).
 * not set (a Terminal or source checkout, the tests): nothing changes.
@@ -29,8 +29,10 @@ import sys
 from urllib.parse import urlsplit
 
 ENV = "STRATA_EGRESS"
-ALLOWED = ("github.com", "api.github.com", "codeload.github.com", "huggingface.co", "hf.co")
-ALLOWED_UNDER = (".githubusercontent.com", ".huggingface.co", ".hf.co")
+# fork (2026-11-29): Hugging Face only - the models, their MTP layers and picture files come from there; GitHub served the update feed and
+# the engine components, which StrataFork no longer fetches (one package, installed by hand)
+ALLOWED = ("huggingface.co", "hf.co")
+ALLOWED_UNDER = (".huggingface.co", ".hf.co")
 
 
 class EgressRefused(OSError):
@@ -77,7 +79,7 @@ def check(url: str, environ=None) -> None:
         raise EgressRefused(errno.ENETUNREACH, f"Strata may not connect to {host or scheme} now (offline mode, or a step that never downloads)")
     if scheme == "https" and (host in ALLOWED or host.endswith(ALLOWED_UNDER)):
         return
-    raise EgressRefused(errno.EACCES, f"Strata downloads from GitHub and Hugging Face only, not from {scheme}://{host}")
+    raise EgressRefused(errno.EACCES, f"StrataFork downloads from Hugging Face only, not from {scheme}://{host}")
 
 
 def _inet_host(sock, address) -> str | None:

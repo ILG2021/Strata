@@ -21,20 +21,22 @@ class Egress(unittest.TestCase):
         egress.check("http://example.com/", {})
 
     def test_the_download_hosts(self):
-        for url in ("https://github.com/a/b", "https://api.github.com/x", "https://huggingface.co/a", "https://cdn-lfs.huggingface.co/x",
-                    "https://cas-bridge.xethub.hf.co/x", "https://objects.githubusercontent.com/x", "http://127.0.0.1:8/x", "http://[::1]:8/",
+        for url in ("https://huggingface.co/a", "https://cdn-lfs.huggingface.co/x",
+                    "https://cas-bridge.xethub.hf.co/x", "http://127.0.0.1:8/x", "http://[::1]:8/",
                     "http://localhost:9/x"):
             egress.check(url, ALLOW)
 
     def test_other_hosts_and_look_alikes(self):
         for url in ("https://example.com/", "https://hf-mirror.com/a", "https://evilhuggingface.co/", "https://huggingface.co.evil.com/",
                     "https://github.com@evil.com/", "http://github.com/a", "ftp://github.com/a", "https://192.168.1.1/", "https://notgithub.com/",
-                    "file://server/share/x", "https://pypi.org/", "https://github.io/"):
+                    "file://server/share/x", "https://pypi.org/", "https://github.io/",
+                    # fork: GitHub is no longer a download host (no update feed, no engine components)
+                    "https://github.com/a/b", "https://api.github.com/x", "https://objects.githubusercontent.com/x", "https://codeload.github.com/x"):
             self.refused(url, ALLOW)
 
     def test_serving_and_offline_reach_this_computer_only(self):
         for env in ({**ALLOW, "STRATA_NO_ACQUIRE": "1"}, {"STRATA_EGRESS": "offline"}, {"STRATA_EGRESS": "typo"}):
-            self.refused("https://github.com/a", env)
+            self.refused("https://huggingface.co/a", env)
             egress.check("http://127.0.0.1:1/", env)
 
     def test_the_hook_sees_urllib(self):
