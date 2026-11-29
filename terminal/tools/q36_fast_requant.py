@@ -14,8 +14,8 @@ int8 expert kernels do not take as a down (engine/src/kernels/cuda/i8_expert.cuh
                      Every 4-bit code is copied as it is; the 32-value block's scale d * (ls - 32) is rounded to fp16
                      (relative error <= 2^-11).  4.25 -> 4.5 bits a value.
   Q4_K   -> Q5_K     exact (Q5_K is Q4_K with one more bit, left 0; q36_mtp_requant.q4_k_to_q5_k).
-  IQ3_S  -> Q5_0     the same values (fork, 2026-11-29: mradermacher's Ornith-1.5-35B-A3B IQ3_S keeps every down as IQ3_S, which the
-                     engine cannot load as a down at all).  An IQ3_S value is db * m, db one scale per 32 values and m an odd integer
+  IQ3_S  -> Q5_0     the same values (fork, 2026-11-29: mradermacher's Ornith-1.5-35B-A3B IQ3_S keeps every down as IQ3_S, which has no
+                     fast prompt route as a down: every layer would take the slow kernels).  An IQ3_S value is db * m, db one scale per 32 values and m an odd integer
                      in -15..15 (a 3-bit grid magnitude and a sign); Q5_0 is d * (q - 16) with one fp16 d per 32 values and q in 0..31,
                      so d = db and q = m + 16: every integer is kept, only db is rounded to fp16 (relative error <= 2^-11, as for
                      IQ4_XS above).  3.44 -> 5.5 bits a value.  (IQ4_NL cannot hold them: its 16 levels are not evenly spaced.)

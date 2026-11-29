@@ -736,7 +736,7 @@ QWEN36_FILES = {
     "Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf": (32611711264, "35fce994cd36104a7dc1bd8a4bdf13778145664c00fdef6773aebc9246e5019c"),
     "Qwen3.6-35B-A3B-Q8_0.gguf": (37801097504, "c1283d8b80c3e38b2735ddbc9766d3b3126f44d6c484be419d4e101d09a76131"),
     # fork: Ornith-1.5-35B-A3B (a coding fine-tune of Qwen3.6-35B-A3B, ornith-ai, MIT), IQ3_S with its MTP block by mradermacher; its IQ3_S
-    # downs are written as Q5_0 after the download, the same values (tools/q36_fast_requant.py: the engine cannot load an IQ3_S down)
+    # downs are written as Q5_0 after the download, the same values (tools/q36_fast_requant.py: an IQ3_S down has no fast prompt route, so every layer's prompt would take the slow kernels)
     "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf": (15615415264, "932479bd7baff2af54c8ffb67d087ed99407e04e76316cd6d1723e827cc52aec"),
     "mmproj-F16.gguf": (899283584, "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160"),
 }
@@ -764,7 +764,7 @@ OWN_PATH_FAMILIES = {
                                        # engine's fast prompt kernels; derived from the pinned `converted`, checked by the tool
                                        "fast": "Qwen3.6-35B-A3B-UD-IQ3_S-fast.gguf"},
                           # fork: Ornith-1.5-35B-A3B, the coding fine-tune of this model (ornith-ai, MIT): one 3-bit size, mradermacher's IQ3_S
-                          # with the MTP block; its IQ3_S downs become Q5_0 after the download (the same values: the engine cannot load them)
+                          # with the MTP block; its IQ3_S downs become Q5_0 after the download (the same values: IQ3_S downs have no fast prompt route)
                           "Ornith-IQ3_S": {"about": "Ornith-1.5 coding fine-tune, 3-bit (IQ3_S); for 8 GB cards and 32 GB of RAM",
                                            "ram_gb": 24, "fast": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S-fast.gguf"}},
                "sha256": QWEN36_FILES,
@@ -906,6 +906,8 @@ REPO_PINS = {
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": CODER_FILES,
     UNSLOTH_REPO: {**UNSLOTH_V31_SHARDS, **UNSLOTH_SHARDS, **UNSLOTH_IQ4_XS_SHARDS, **UNSLOTH_BIG_SHARDS},
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": QWEN36_FILES,
+    # fork: Ornith's file, a size of the Qwen3.6 family published in another repository (download()'s pinned-size paths find it here)
+    "mradermacher/Ornith-1.5-35B-A3B-MTP-i1-GGUF": {n: QWEN36_FILES[n] for n in ("Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf",)},
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
@@ -10004,7 +10006,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
                 warn(f"not enough free disk space to optimize {ready.name} for faster prompts (~{need:.0f} GB): "
                      "the app does it at the first load when there is room")
             else:
-                say(f"  Converting the experts' IQ4_XS downs for the fast prompt kernels (a few minutes, about {need / 1.1:.1f} GB written)")
+                say(f"  Converting the experts' downs for the fast prompt kernels (a few minutes, about {need / 1.1:.1f} GB written)")
                 run([sys.executable, str(fast_tool), str(ready), str(fast)])
                 if fast_ok(fast):
                     drop(ready, f"the optimized {fast.name} is what the engine runs")

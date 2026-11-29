@@ -53,6 +53,19 @@ class FastFile(unittest.TestCase):
         self.assertEqual((h + "Q.gguf", h + "O.gguf"), ("https://x/u/Q.gguf", "https://x/m/O.gguf"))
         del spec
 
+    def test_ornith_resolves_to_its_repository_and_its_pin(self):
+        # what setup actually builds: the file name, the address in mradermacher's repository, and the pin download() finds there
+        import setup
+        fam = setup.OWN_PATH_FAMILIES["qwen36"]
+        name = fam["file"].format(q="Ornith-IQ3_S")
+        url = fam["hf"] + name
+        self.assertEqual(name, "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf")
+        self.assertIn("/mradermacher/Ornith-1.5-35B-A3B-MTP-i1-GGUF/resolve/a298048b9540a6ac95a22dcdfaf7d7037a6bc31f/", url)
+        self.assertEqual(setup.file_pin(url), fam["sha256"][name])
+        # every other size: Unsloth's folder and pattern, as before
+        self.assertEqual(fam["file"].format(q="UD-IQ3_S"), "Qwen3.6-35B-A3B-UD-IQ3_S.gguf")
+        self.assertIn("/unsloth/Qwen3.6-35B-A3B-MTP-GGUF/", fam["hf"] + "Qwen3.6-35B-A3B-UD-IQ3_S.gguf")
+
     def test_the_app_removes_only_setups_compact_file(self):
         self.assertIn(r"if(!/-compact\.gguf$/i.test(src))return;", LOAD)
 
