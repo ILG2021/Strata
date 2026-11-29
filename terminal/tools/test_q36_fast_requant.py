@@ -46,6 +46,26 @@ def iq4_xs_blocks(rng, n: int) -> np.ndarray:
     return b
 
 
+class IQ3S(unittest.TestCase):
+    def test_iq3_s_codes_are_gguf_pys_values(self):
+        q = F.gguf_quants()
+        q.IQ3_S.init_grid()
+        rng = np.random.default_rng(7)
+        b = random_blocks(rng, 300, 110, [0])
+        b[:, 0:2] = rng.uniform(1e-4, 3e-3, 300).astype("<f2").view(np.uint8).reshape(-1, 2)
+        np.testing.assert_array_equal(F.dequant_iq3_s(b), q.IQ3_S.dequantize_blocks(b.copy()).reshape(-1).astype(np.float32))
+
+    def test_requantized_within_the_bound(self):
+        rng = np.random.default_rng(8)
+        b = random_blocks(rng, 400, 110, [0])
+        b[:, 0:2] = rng.uniform(1e-4, 3e-3, 400).astype("<f2").view(np.uint8).reshape(-1, 2)
+        x = F.dequant_iq3_s(b).reshape(-1, 256)
+        y = F.dequant_iq4_nl(F.iq3_s_to_iq4_nl(b)).reshape(-1, 256)
+        rel = np.sqrt(((x - y) ** 2).mean(1) / (x * x).mean(1))
+        self.assertLess(rel.max(), F.REQUANT_MAX_REL)
+        self.assertLess(rel.mean(), 0.08)
+
+
 class Formats(unittest.TestCase):
     def test_iq4_xs_matches_ggml(self):
         rng = np.random.default_rng(1)
@@ -77,8 +97,8 @@ class WholeFile(unittest.TestCase):
 
     def make(self, d: pathlib.Path, layers, dup_key=True) -> pathlib.Path:
         rng = np.random.default_rng(3)
-        geom = {12: 144, 13: 176, 22: 82, 23: 136, 20: 18, 21: 110}
-        f16_at = {12: [0, 2], 13: [0, 2], 22: [0], 23: [0], 20: [0], 21: [0]}
+        geom = {12: 144, 13: 176, 22: 82, 23: 136, 20: 18, 21: 110, 18: 98}
+        f16_at = {12: [0, 2], 13: [0, 2], 22: [0], 23: [0], 20: [0], 21: [0], 18: [0]}
 
         def blocks(typ, n_vals):
             if typ == 23:
@@ -152,13 +172,42 @@ class WholeFile(unittest.TestCase):
     def test_q4_k_down_becomes_q5_k_and_unconvertible_layers_are_reported(self):
         with tempfile.TemporaryDirectory() as td:
             d = pathlib.Path(td)
-            # layer 0: a Q4_K down (exact to Q5_K); layer 1: an IQ3_S down (no value-keeping conversion: left, reported)
-            src = self.make(d, [(22, 22, 12), (22, 22, 21), (12, 12, 13)], dup_key=False)
+            # layer 0: a Q4_K down (exact to Q5_K); layer 1: an IQ3_XXS down (no conversion here: left, reported)
+            src = self.make(d, [(22, 22, 12), (22, 22, 18), (12, 12, 13)], dup_key=False)
             r = F.run(src, d / "out.gguf")
             self.assertEqual((r["converted"], r["slow"]), (1, [1]))
             types = {t.name: t.type_id for t in GGUFFile(d / "out.gguf").tensors}
             self.assertEqual(types["blk.0.ffn_down_exps.weight"], 13)
-            self.assertEqual(types["blk.1.ffn_down_exps.weight"], 21)
+            self.assertEqual(types["blk.1.ffn_down_exps.weight"], 18)
+
+    def test_iq3_s_downs_are_requantized_in_worker_processes(self):
+        # mradermacher's Ornith IQ3_S: IQ3_S everywhere, the MTP block too; the downs become IQ4_NL (requantized), gate / up stay
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STRATA_REQUANT_WORKERS": "2"}):
+            d = pathlib.Path(td)
+            src = self.make(d, [(21, 21, 21), (21, 21, 21)], dup_key=False)
+            r = F.run(src, d / "out.gguf")
+            self.assertEqual((r["converted"], r["slow"]), (2, []))
+            self.assertEqual(F.check(d / "out.gguf")[0], 0)
+            b = GGUFFile(d / "out.gguf")
+            types = {t.name: t.type_id for t in b.tensors}
+            self.assertEqual((types["blk.0.ffn_gate_exps.weight"], types["blk.0.ffn_down_exps.weight"]), (21, 20))
+            self.assertIn("blk.1.ffn_down_exps.weight: IQ3_S -> IQ4_NL (requantized)", b.metadata[F.KEY])
+            # the values: within the requantization's bound, and the same file from one process
+            a = GGUFFile(src)
+            ra, rb = src.read_bytes(), (d / "out.gguf").read_bytes()
+            ta = next(t for t in a.tensors if t.name == "blk.0.ffn_down_exps.weight")
+            tb = next(t for t in b.tensors if t.name == "blk.0.ffn_down_exps.weight")
+            x = F.dequant_iq3_s(np.frombuffer(ra[a.data_start + ta.offset:][:F._nbytes(21, ta.shape)], np.uint8)).reshape(-1, 256)
+            y = F.dequant_iq4_nl(np.frombuffer(rb[b.data_start + tb.offset:][:F._nbytes(20, tb.shape)], np.uint8)).reshape(-1, 256)
+            rel = np.sqrt(((x - y) ** 2).mean(1) / (x * x).mean(1))
+            self.assertLess(rel.max(), F.REQUANT_MAX_REL)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STRATA_REQUANT_WORKERS": "1"}):
+            d2 = pathlib.Path(td)
+            src2 = self.make(d2, [(21, 21, 21), (21, 21, 21)], dup_key=False)
+            F.run(src2, d2 / "one.gguf")
+            self.assertEqual((d2 / "one.gguf").read_bytes(), rb, "workers or not, the same bytes")
 
     def test_nothing_to_do_writes_nothing(self):
         with tempfile.TemporaryDirectory() as td:

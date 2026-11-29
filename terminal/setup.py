@@ -119,6 +119,7 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "bba88856f8c3c0c9e40e45f82d05e228b814ac43",  # 2026-10-19 (the new expert-pruned shard 1)
     "unsloth/Qwen3.8-Flash-Next-GGUF": "38bb39ee97821de2c9009abb7e93950eec396e66",                   # 2026-09-30
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",                  # 2026-10-12
+    "mradermacher/Ornith-1.5-35B-A3B-MTP-i1-GGUF": "a298048b9540a6ac95a22dcdfaf7d7037a6bc31f",       # 2026-08-22 (fork: Ornith IQ3_S)
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": "1ada08422e404aca51ab9df665f089f34c419c6b",           # 2026-10-13
 }
 
@@ -134,6 +135,33 @@ def hf_endpoint() -> str:
 def hf(repo: str) -> str:
     """The download folder of a Hugging Face repository at its pinned revision."""
     return f"{hf_endpoint()}/{repo}/resolve/{HF_REVISIONS[repo]}/"
+
+
+class ByModel(str):
+    """Fork: a family's file-name pattern whose answer depends on the size, for a size published under another name (Ornith in the Qwen3.6
+    family): ``fam["file"].format(q=model)`` is a size's file name everywhere, so a table answers for those sizes and the pattern for the rest."""
+
+    def __new__(cls, pattern: str, table: dict):
+        obj = super().__new__(cls, pattern)
+        obj.table = dict(table)
+        return obj
+
+    def format(self, *args, **kw):                       # noqa: A003 - the override is the point
+        q = kw.get("q")
+        return self.table[q] if q in self.table else str.format(self, *args, **kw)
+
+
+class ByFile(str):
+    """Fork: a family's download folder for a file published in another repository (Ornith in the Qwen3.6 family): ``fam["hf"] + name`` is
+    how setup builds a file's address, so a table names those files' folders and the family's folder serves the rest."""
+
+    def __new__(cls, folder: str, table: dict):
+        obj = super().__new__(cls, folder)
+        obj.table = dict(table)
+        return obj
+
+    def __add__(self, other):
+        return self.table.get(other, str(self)) + other
 
 
 def hf_unpinned(url: str) -> str:
@@ -707,13 +735,17 @@ QWEN36_FILES = {
     "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf": (22853663008, "55983c5a75a1ab969824077b3bb3de4146e82a9234072b48ad4e8f92ad3fe9f1"),
     "Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf": (32611711264, "35fce994cd36104a7dc1bd8a4bdf13778145664c00fdef6773aebc9246e5019c"),
     "Qwen3.6-35B-A3B-Q8_0.gguf": (37801097504, "c1283d8b80c3e38b2735ddbc9766d3b3126f44d6c484be419d4e101d09a76131"),
+    # fork: Ornith-1.5-35B-A3B (a coding fine-tune of Qwen3.6-35B-A3B, ornith-ai, MIT), IQ3_S with its MTP block by mradermacher; its IQ3_S
+    # downs are requantized as IQ4_NL after the download (tools/q36_fast_requant.py: the engine cannot load an IQ3_S down)
+    "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf": (15615415264, "932479bd7baff2af54c8ffb67d087ed99407e04e76316cd6d1723e827cc52aec"),
     "mmproj-F16.gguf": (899283584, "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160"),
 }
 OWN_PATH_FAMILIES = {
     "qwen36": {"title": "Qwen3.6-35B-A3B", "by": "Qwen; GGUFs with the MTP layer by Unsloth", "arch": "qwen35moe",
                "about": "35B mixture of experts with 3B active (256 experts, top-8): a smaller cousin of "
                         "Qwen3.8-Flash-Next with the same tokenizer",
-               "hf": hf("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), "file": "Qwen3.6-35B-A3B-{q}.gguf", "tag": "qwen36-",
+               "hf": ByFile(hf("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), {"Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf": hf("mradermacher/Ornith-1.5-35B-A3B-MTP-i1-GGUF")}),
+               "file": ByModel("Qwen3.6-35B-A3B-{q}.gguf", {"Ornith-IQ3_S": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf"}), "tag": "qwen36-",
                "mmproj_hf": hf("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), "mmproj": "mmproj-F16.gguf",
                "name": "qwen3.6-35b-a3b", "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen3.6-35B-A3B",
                # RAM: the engine keeps a copy of every expert in RAM when they do not all fit in VRAM (the hybrid mode),
@@ -730,7 +762,11 @@ OWN_PATH_FAMILIES = {
                                        "via": "Qwen3.6-35B-A3B-UD-IQ3_S-strata.gguf",
                                        # fork: then its IQ4_XS downs as IQ4_NL (tools/q36_fast_requant.py), the formats of the
                                        # engine's fast prompt kernels; derived from the pinned `converted`, checked by the tool
-                                       "fast": "Qwen3.6-35B-A3B-UD-IQ3_S-fast.gguf"}},
+                                       "fast": "Qwen3.6-35B-A3B-UD-IQ3_S-fast.gguf"},
+                          # fork: Ornith-1.5-35B-A3B, the coding fine-tune of this model (ornith-ai, MIT): one 3-bit size, mradermacher's IQ3_S
+                          # with the MTP block; its IQ3_S downs become IQ4_NL after the download (requantized: the engine cannot load them)
+                          "Ornith-IQ3_S": {"about": "Ornith-1.5 coding fine-tune, 3-bit (IQ3_S); for 8 GB cards and 32 GB of RAM",
+                                           "ram_gb": 24, "fast": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S-fast.gguf"}},
                "sha256": QWEN36_FILES,
                # the engine's KV cache per context token: 10 attention layers + the MTP block, 2 KV heads x 256, K and
                # V in fp32 (strata-q36)
@@ -9961,7 +9997,8 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             if mid is not None:
                 drop(mid, f"the compact {ready.name} is what the engine runs")
             gguf = ready
-        if conv and fast is not None:                  # fork: the converted file's IQ4_XS downs as IQ4_NL, then the engine runs that
+        if fast is not None:                           # fork: the downs of the fast kernels (the converted file's, or the download's), then the engine runs that
+            ready = ready if conv else gguf
             need = ready.stat().st_size * 1.1 / 1e9
             if free_gb(folder) < need + 1:
                 warn(f"not enough free disk space to optimize {ready.name} for faster prompts (~{need:.0f} GB): "

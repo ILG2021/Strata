@@ -14,6 +14,12 @@ int8 expert kernels do not take as a down (engine/src/kernels/cuda/i8_expert.cuh
                      Every 4-bit code is copied as it is; the 32-value block's scale d * (ls - 32) is rounded to fp16
                      (relative error <= 2^-11).  4.25 -> 4.5 bits a value.
   Q4_K   -> Q5_K     exact (Q5_K is Q4_K with one more bit, left 0; q36_mtp_requant.q4_k_to_q5_k).
+  IQ3_S  -> IQ4_NL   requantized (fork, 2026-11-29: mradermacher's Ornith-1.5-35B-A3B IQ3_S keeps every down as IQ3_S, which the engine
+                     cannot load as a down at all).  An IQ3_S value is db * m, db one scale per 32 values and m an odd integer in
+                     -15..15 (a 3-bit grid magnitude and a sign); each 32 values are written as IQ4_NL with the scale and codes that fit
+                     those exact values best (the 15 candidate scales of ggml's quantize_row_iq4_nl_impl, then the least-squares scale
+                     of the chosen codes).  Not bit-exact: IQ4_NL's 16 levels are finer than IQ3_S's, so what is added is small next to
+                     the IQ3_S rounding itself (the tests measure it).  3.44 -> 4.5 bits a value.  The note in the metadata says so.
 
 Nothing else changes: every other tensor is copied byte for byte, the metadata is kept (one entry, strata.q36.fast_requant,
 says what was converted; a key the file has twice - q36_mtp_requant's two passes each add strata.q36.mtp_requant - is
@@ -44,8 +50,11 @@ Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS = 12, 13, 14, 20, 23
 I8_GU = {16, 17, 18, 21, 22, 23, 29, 42, 12, 13, 14, 8}
 I8_D = {20, 42, 6, 8, 7, 13, 14}
 # what a down that has no route becomes (only value-keeping conversions)
-DOWN_TO = {IQ4_XS: IQ4_NL, Q4_K: Q5_K}
+IQ3_S = 21
+DOWN_TO = {IQ4_XS: IQ4_NL, Q4_K: Q5_K, IQ3_S: IQ4_NL}
+LOSSY = {(IQ3_S, IQ4_NL)}                          # requantized, not a copy of the codes
 KEY = "strata.q36.fast_requant"
+REQUANT_MAX_REL = 0.12          # a requantized 256-value block: its RMS error against the IQ3_S values, relative to their RMS (the tests measure ~0.05)
 EXPERT_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 CHUNK = 64 << 20
 KVALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float32)
@@ -92,7 +101,114 @@ def dequant_iq4_nl(raw: np.ndarray) -> np.ndarray:
     return (_f16(b[:, 0:2])[:, None] * v).reshape(-1)
 
 
-ENCODE = {(IQ4_XS, IQ4_NL): (iq4_xs_to_iq4_nl, 136), (Q4_K, Q5_K): (q4_k_to_q5_k, 144)}
+# ---- IQ3_S, read with gguf-py's own grid (the bundle carries third_party/strata-gguf-py; quants.py is loaded on its own: gguf's
+# __init__ imports modules that need packages this tool does not)
+def _gguf_py_dir() -> pathlib.Path:
+    here = pathlib.Path(__file__).resolve().parent
+    for d in (here.parent / "third_party" / "strata-gguf-py", here.parents[1] / "engine" / "third_party" / "strata-gguf-py"):
+        if (d / "gguf" / "quants.py").is_file():
+            return d
+    raise ValueError("gguf-py (third_party/strata-gguf-py) is not beside this tool")
+
+
+def gguf_quants():
+    """gguf-py's quants module (its IQ3_S grid and reference dequantizers), loaded under a private package name."""
+    import importlib
+    import types
+    name = "_strata_gguf"
+    if name + ".quants" not in sys.modules:
+        pkg = types.ModuleType(name)
+        pkg.__path__ = [str(_gguf_py_dir() / "gguf")]
+        sys.modules[name] = pkg
+    return importlib.import_module(name + ".quants")
+
+
+_GRID = None
+
+
+def _iq3s_grid() -> np.ndarray:
+    global _GRID
+    if _GRID is None:
+        q = gguf_quants().IQ3_S
+        q.init_grid()
+        _GRID = np.asarray(q.grid, np.float32).reshape(512, 4).astype(np.int8)     # odd magnitudes 1..15
+    return _GRID
+
+
+def iq3_s_codes(raw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """IQ3_S blocks (n, 110): d, qs[64], qh[8], signs[32], scales[4] -> (db (n, 8) float32, m (n, 8, 32) int8): value = db * m
+    (gguf-py IQ3_S.dequantize_blocks, kept as integers)."""
+    b = raw.reshape(-1, 110)
+    n = b.shape[0]
+    d = _f16(b[:, 0:2])
+    qs, qh, signs, scales = b[:, 2:66], b[:, 66:74], b[:, 74:106], b[:, 106:110]
+    sc = ((scales[:, :, None] >> np.array([0, 4], np.uint8)[None, None, :]) & 0x0F).reshape(n, 8).astype(np.float32)
+    db = d[:, None] * (1.0 + 2.0 * sc)
+    sg = np.unpackbits(np.ascontiguousarray(signs), axis=1, bitorder="little").reshape(n, 8, 32)       # bit i of byte j: value 8j + i
+    hb = np.unpackbits(np.ascontiguousarray(qh), axis=1, bitorder="little").astype(np.uint16)          # (n, 64): the 9th index bit
+    idx = qs.astype(np.uint16) | (hb << 8)
+    mag = _iq3s_grid()[idx].reshape(n, 8, 32)
+    return db, np.where(sg != 0, -mag, mag).astype(np.int8)
+
+
+def dequant_iq3_s(raw: np.ndarray) -> np.ndarray:
+    db, m = iq3_s_codes(raw)
+    return (db[:, :, None] * m.astype(np.float32)).reshape(-1)
+
+
+# ---- IQ4_NL from those odd integers, by table: a 32-value block's m take 16 values (-15, -13, .., 15) and its largest-magnitude value
+# one of 16, so ggml's candidate scales (itry -7..7: inverse scale (itry + kvalues[0]) / max) and their nearest codes are tables
+_NL_TRIES = np.arange(-7, 8)
+_M_VALUES = np.arange(-15, 16, 2, dtype=np.float32)                   # bin b <-> m = 2b - 15
+
+
+def _nl_tables():
+    """For every signed block maximum (16) and try (15): the code of every bin, and its m * kvalue and kvalue^2."""
+    code = np.empty((16, _NL_TRIES.size, 16), np.uint8)
+    for i, mx in enumerate(_M_VALUES):
+        for j, itry in enumerate(_NL_TRIES):
+            inv = (itry + KVALUES[0]) / mx
+            code[i, j] = np.abs(_M_VALUES[:, None] * inv - KVALUES[None, :]).argmin(1)
+    kv = KVALUES[code]
+    return code, _M_VALUES[None, None, :] * kv, kv * kv
+
+
+_CODE, _QX, _Q2 = _nl_tables()
+# per block maximum: (16 bins, 2 x 15 tries) - a block's sums for every try are its bin counts times this (sum m * kv | sum kv^2)
+_QB = np.ascontiguousarray(np.concatenate([_QX.transpose(0, 2, 1), _Q2.transpose(0, 2, 1)], axis=2))
+
+
+def iq3_s_to_iq4_nl(raw: np.ndarray) -> np.ndarray:
+    """IQ3_S blocks (n, 110) -> IQ4_NL blocks (8n, 18): each 32 values requantized (see the module text)."""
+    db, m = iq3_s_codes(raw)
+    nb = db.size
+    m = m.reshape(nb, 32)
+    bins = ((m + 15) >> 1).astype(np.uint8)                                       # 0..15 (m odd in -15..15)
+    r = np.arange(nb)
+    # the block's largest-magnitude value with its sign (the first one on a tie, as ggml's loop)
+    mi = bins[r, np.abs(m).argmax(1)].astype(np.intp)
+    hist = np.empty((nb, 16), np.float32)
+    for k in range(16):
+        hist[:, k] = (bins == k).sum(1)
+    tries = _NL_TRIES.size
+    s = np.empty((nb, 2 * tries), np.float32)
+    for k in range(16):                                                           # blocks grouped by their maximum: one small product each
+        sel = np.nonzero(mi == k)[0]
+        if sel.size:
+            s[sel] = hist[sel] @ _QB[k]
+    sqx, sq2 = s[:, :tries], s[:, tries:]                                          # per try: sum m * kv, sum kv^2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        score = np.where(sq2 > 0, sqx * sqx / sq2, -1.0)
+    best = score.argmax(1)
+    codes = _CODE[mi, best][r[:, None], bins]                                     # (nb, 32)
+    scale = np.where(sq2[r, best] > 0, sqx[r, best] / sq2[r, best], 0.0)
+    out = np.empty((nb, 18), np.uint8)
+    out[:, 0:2] = (db.reshape(-1) * scale).astype("<f2").view(np.uint8).reshape(-1, 2)
+    out[:, 2:18] = codes[:, 0:16] | (codes[:, 16:32] << 4)
+    return out
+
+
+ENCODE = {(IQ4_XS, IQ4_NL): (iq4_xs_to_iq4_nl, 136), (Q4_K, Q5_K): (q4_k_to_q5_k, 144), (IQ3_S, IQ4_NL): (iq3_s_to_iq4_nl, 110)}
 
 
 # --------------------------------------------------------------------------------------------- the plan
@@ -177,20 +293,41 @@ def _kv_string(key: str, value: str) -> bytes:
     return struct.pack("<Q", len(k)) + k + struct.pack("<I", 8) + struct.pack("<Q", len(v)) + v
 
 
-def _convert_tensor(src, offset: int, src_type: int, dst_type: int, nbytes: int, out) -> int:
+def _encode_chunk(job) -> bytes:
+    """One chunk of a tensor's blocks through its encoder (module level: the worker processes run it)."""
+    src_type, dst_type, raw = job
     fn, bb = ENCODE[(src_type, dst_type)]
+    return fn(np.frombuffer(raw, np.uint8).reshape(-1, bb)).tobytes()
+
+
+def _workers() -> int:
+    """Worker processes for a requantization (the copies are fast enough alone): every core but two, at most 12; STRATA_REQUANT_WORKERS."""
+    want = os.environ.get("STRATA_REQUANT_WORKERS")
+    if want and want.isdigit():
+        return max(1, int(want))
+    return max(1, min(12, (os.cpu_count() or 2) - 2))
+
+
+def _convert_tensor(src, offset: int, src_type: int, dst_type: int, nbytes: int, out, pool=None) -> int:
+    _fn, bb = ENCODE[(src_type, dst_type)]
     n_blocks, done, written = nbytes // bb, 0, 0
     step = max(1, (4 << 20) // bb)
     src.seek(offset)
-    while done < n_blocks:
-        k = min(step, n_blocks - done)
-        raw = np.frombuffer(src.read(k * bb), np.uint8)
-        if raw.size != k * bb:
-            raise ValueError("the source file ends inside a tensor")
-        q = fn(raw.reshape(k, bb))
-        out.write(q.tobytes())
-        written += q.size
-        done += k
+
+    def chunks():
+        nonlocal done
+        while done < n_blocks:
+            k = min(step, n_blocks - done)
+            raw = src.read(k * bb)
+            if len(raw) != k * bb:
+                raise ValueError("the source file ends inside a tensor")
+            done += k
+            yield (src_type, dst_type, raw)
+
+    parts = pool.map(_encode_chunk, chunks(), chunksize=1) if pool is not None else map(_encode_chunk, chunks())
+    for q in parts:                                    # in order: map keeps it
+        out.write(q)
+        written += len(q)
     return written
 
 
@@ -211,8 +348,10 @@ def run(src_path: pathlib.Path, out_path: pathlib.Path, progress=None) -> dict:
         if key not in last:
             order.append(key)
         last[key] = raw
-    note = "; ".join(f"{n}: {GGML_TYPES[next(t.type_id for t in g.tensors if t.name == n)]} -> {GGML_TYPES[p['convert'][n]]}"
-                     for n in sorted(p["convert"]))
+    def _one(n):
+        src = next(t.type_id for t in g.tensors if t.name == n)
+        return f"{n}: {GGML_TYPES[src]} -> {GGML_TYPES[p['convert'][n]]}" + (" (requantized)" if (src, p["convert"][n]) in LOSSY else "")
+    note = "; ".join(_one(n) for n in sorted(p["convert"]))
     last[KEY] = _kv_string(KEY, note)
     if KEY not in order:
         order.append(KEY)
@@ -233,6 +372,23 @@ def run(src_path: pathlib.Path, out_path: pathlib.Path, progress=None) -> dict:
 
     tmp = out_path.with_name(out_path.name + ".part")
     t0, done = time.time(), 0
+    pool = None
+    if any((t.type_id, p["convert"][t.name]) in LOSSY for t in g.tensors if t.name in p["convert"]) and _workers() > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        pool = ProcessPoolExecutor(max_workers=_workers())
+    try:
+        _write(src_path, tmp, g, head, kv, order, infos, layout, align, total, pool, progress)
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+    verify(src_path, tmp, p["convert"])
+    os.replace(tmp, out_path)
+    return {"converted": len(p["convert"]), "slow": p["slow"], "bytes": out_path.stat().st_size,
+            "seconds": round(time.time() - t0, 1)}
+
+
+def _write(src_path, tmp, g, head, kv, order, infos, layout, align, total, pool, progress) -> None:
+    done = 0
     with src_path.open("rb") as src, tmp.open("wb") as out:
         out.write(head[:16] + struct.pack("<Q", len(order)))
         out.write(kv)
@@ -254,15 +410,12 @@ def run(src_path: pathlib.Path, out_path: pathlib.Path, progress=None) -> dict:
                         raise ValueError(f"the source file ends inside {t.name}")
                     out.write(buf)
                     left -= len(buf)
-            elif _convert_tensor(src, g.data_start + t.offset, t.type_id, new_type, nb_src, out) != nb_dst:
+            elif _convert_tensor(src, g.data_start + t.offset, t.type_id, new_type, nb_src, out,
+                                 pool if (t.type_id, new_type) in LOSSY else None) != nb_dst:
                 raise ValueError(f"{t.name}: the converted size is not {nb_dst} bytes")
             done += nb_src
             if progress:
                 progress(done, total)
-    verify(src_path, tmp, p["convert"])
-    os.replace(tmp, out_path)
-    return {"converted": len(p["convert"]), "slow": p["slow"], "bytes": out_path.stat().st_size,
-            "seconds": round(time.time() - t0, 1)}
 
 
 def verify(src_path: pathlib.Path, out_path: pathlib.Path, convert: dict, samples: int = 64) -> None:
@@ -299,6 +452,16 @@ def verify(src_path: pathlib.Path, out_path: pathlib.Path, convert: dict, sample
                     tol = np.abs(x).max() * 2.0 ** -10 + 1e-30
                     if not np.all(np.abs(x - y) <= tol):
                         raise ValueError(f"check failed: {ta.name} block {int(i)} values differ by {np.abs(x - y).max()}")
+            if (ta.type_id, tb.type_id) == (IQ3_S, IQ4_NL):
+                n_super = na // 110
+                for i in rng.integers(0, n_super, size=samples):
+                    fa.seek(a.data_start + ta.offset + int(i) * 110)
+                    fb.seek(b.data_start + tb.offset + int(i) * 8 * 18)
+                    x = dequant_iq3_s(np.frombuffer(fa.read(110), np.uint8))
+                    y = dequant_iq4_nl(np.frombuffer(fb.read(8 * 18), np.uint8))
+                    rel = np.sqrt(np.mean((x - y) ** 2) / max(np.mean(x * x), 1e-30))
+                    if not rel < REQUANT_MAX_REL:
+                        raise ValueError(f"check failed: {ta.name} block {int(i)} requantized with relative RMS error {rel:.3f}")
             # (Q4_K -> Q5_K is a byte copy into the new layout: q36_mtp_requant's tests hold it exact)
 
 

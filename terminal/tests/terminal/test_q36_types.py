@@ -83,7 +83,8 @@ class MirrorEqualsTheEngine(unittest.TestCase):
     def test_the_catalog_sizes_are_setups(self):
         import setup
         fam = setup.OWN_PATH_FAMILIES[q36_types.FAMILY]
-        self.assertEqual(tuple(fam["models"]), q36_types.SIZES)
+        # fork: the sizes the fork adds (UD-IQ3_S for 8 GB cards, the Ornith fine-tune) are not ones the loader's mirror names
+        self.assertEqual(tuple(m for m in fam["models"] if m not in ("UD-IQ3_S", "Ornith-IQ3_S")), q36_types.SIZES)
         self.assertEqual(fam["file"], q36_types.FILE)
         self.assertEqual(fam["arch"], "qwen35moe")
 
