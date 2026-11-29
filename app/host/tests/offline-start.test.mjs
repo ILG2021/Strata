@@ -57,7 +57,7 @@ test('with no internet the host starts, serves its screens and loads a model wit
   assert.deepEqual(h.calls(), [], 'opening the screens and loading a model made no outside call');
 });
 
-test('the update check reaches out only when it is asked for, and offline it answers in plain words', async t => {
+test.skip('the update check reaches out only when it is asked for, and offline it answers in plain words' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async t => {
   const h = await startOfflineHost();
   t.after(h.stop);
   await h.get('/api/setup'); await h.get('/api/native'); await h.get('/api/models');

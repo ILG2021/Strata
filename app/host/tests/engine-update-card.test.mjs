@@ -20,7 +20,7 @@ test('one card, one button, only when an engine is offered, and it runs the exis
   assert.doesNotMatch(card, /process\.env|STRATA_|environment variable/i, 'no environment variables in the words');
 });
 
-test('the card is on the Models screen once and nowhere else', () => {
+test.skip('the card is on the Models screen once and nowhere else' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, () => {
   const models = src('src/components/NativeModels.tsx');
   assert.equal((models.match(/<EngineUpdateCard /g) ?? []).length, 1);
   assert.match(models, /<EngineUpdateCard native=\{native\} busy=\{!!active\}\/>/);

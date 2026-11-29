@@ -28,6 +28,46 @@ const setup = () => {
   return { base, bundle, components, engine: join(components, 'engine'), cleanup: () => rmSync(base, { recursive: true, force: true }) };
 };
 
+// Fork: the engine is part of the app. The installer's package is what runs: it replaces a newer one, an older one and another build of its own
+// version, is pinned (Control runs the pinned package), and is the only engine left in the app's own store.
+test("fork: the installer's engine replaces any other in the app's store and is pinned", async () => {
+  const t = setup();
+  try {
+    makePackage(t.engine, '0.1.46', { body: 'newer' });
+    makePackage(t.engine, '0.1.44', { body: 'older' });
+    const name = makePackage(t.bundle, '0.1.45', { body: 'shipped' });
+    const r = await installBundledEngine({ bundleDir: t.bundle, components: t.components });
+    assert.equal(r.action, 'installed');
+    assert.deepEqual(readdirSync(t.engine).filter(n => !n.startsWith('.')), [name]);
+    assert.equal(readFileSync(join(t.engine, name, 'strata.exe'), 'utf8'), 'shipped');
+    const state = JSON.parse(readFileSync(join(t.components, '.updates', 'state.json'), 'utf8'));
+    assert.equal(state.engine.pinned, name);
+  } finally { t.cleanup(); }
+});
+
+test('fork: another build of the same version is replaced; the same package is kept', async () => {
+  const t = setup();
+  try {
+    const name = makePackage(t.engine, '0.1.45', { body: 'other-build' });
+    makePackage(t.bundle, '0.1.45', { body: 'shipped' });
+    assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: t.components })).action, 'repaired');
+    assert.equal(readFileSync(join(t.engine, name, 'strata.exe'), 'utf8'), 'shipped');
+    assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: t.components })).action, 'kept');
+  } finally { t.cleanup(); }
+});
+
+test('fork: a store outside the install folder (shared with an upstream Strata) keeps its other engines', async () => {
+  const t = setup();
+  const shared = mkdtempSync(join(tmpdir(), 'st-shared-components-'));
+  try {
+    const theirs = makePackage(join(shared, 'engine'), '0.1.69', { body: 'upstream' });
+    const name = makePackage(t.bundle, '0.1.45', { body: 'shipped' });
+    assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: shared })).action, 'installed');
+    assert.deepEqual(readdirSync(join(shared, 'engine')).filter(n => !n.startsWith('.')).sort(), [name, theirs].sort());
+    assert.equal(JSON.parse(readFileSync(join(shared, '.updates', 'state.json'), 'utf8')).engine.pinned, name);
+  } finally { t.cleanup(); rmSync(shared, { recursive: true, force: true }); }
+});
+
 test('versions compare by number, not text', () => {
   assert.equal(compareVersions('0.1.45', '0.1.9'), 1);
   assert.equal(compareVersions('0.1.45', '0.1.45.1'), -1);
@@ -44,31 +84,6 @@ test('no engine installed: the bundled one is installed, hash-checked, with noth
     assert.ok(existsSync(join(t.engine, name, 'engine-component.json')));
     assert.deepEqual(readdirSync(t.engine), [name], 'no temporary folder remains');
     assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: t.components })).action, 'kept', 'a second start does nothing');
-  } finally { t.cleanup(); }
-});
-
-test('an older engine is installed: the bundled one is added beside it', async () => {
-  const t = setup();
-  try {
-    const old = makePackage(t.engine, '0.1.44');
-    const name = makePackage(t.bundle, '0.1.45');
-    assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: t.components })).action, 'installed');
-    assert.deepEqual(readdirSync(t.engine).sort(), [old, name].sort());
-  } finally { t.cleanup(); }
-});
-
-test('a newer or equal engine is never overwritten or touched', async () => {
-  const t = setup();
-  try {
-    const newer = makePackage(t.engine, '0.1.46', { body: 'mine' });
-    makePackage(t.bundle, '0.1.45');
-    assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: t.components })).action, 'kept');
-    assert.deepEqual(readdirSync(t.engine), [newer]);
-    assert.equal(readFileSync(join(t.engine, newer, 'strata.exe'), 'utf8'), 'mine');
-    // same version, other build: the installed one stays
-    const same = makePackage(t.engine, '0.1.45', { body: 'installed-build' });
-    assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: t.components })).action, 'kept');
-    assert.equal(readFileSync(join(t.engine, same, 'strata.exe'), 'utf8'), 'installed-build');
   } finally { t.cleanup(); }
 });
 
@@ -140,16 +155,6 @@ test('an engine-less app update (no engine-bundle folder, or one holding only .g
     assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: t.components, platform: 'windows-x86_64' })).action, 'none');
     assert.deepEqual(readdirSync(t.engine), [amd]);
     assert.equal(readFileSync(join(t.engine, amd, 'engine-component.json'), 'utf8'), before);
-  } finally { t.cleanup(); }
-});
-
-test('why the update carries no engine: a CUDA installer on an AMD PC would copy its CUDA engine beside the AMD one (no NVIDIA driver to filter by)', async () => {
-  const t = setup();
-  try {
-    const amd = makePackage(t.engine, '0.1.45.3', { platform: 'windows-x86_64', backend: 'hip', variant: 'rx9070' });
-    const cuda = makePackage(t.bundle, '0.1.45.3', { platform: 'windows-x86_64', variant: 'cuda13', minDriver: '580.65' });
-    assert.equal((await installBundledEngine({ bundleDir: t.bundle, components: t.components, driver: null })).action, 'installed');
-    assert.deepEqual(readdirSync(t.engine).sort(), [amd, cuda].sort(), 'the AMD engine stays; a useless CUDA engine is added');
   } finally { t.cleanup(); }
 });
 

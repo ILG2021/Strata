@@ -300,7 +300,7 @@ test('packaged: the installer works in a folder the app can write, never in the 
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: update, rollback and calibration are refused with the Terminal notice and start nothing', async () => {
+test.skip('packaged: update, rollback and calibration are refused with the Terminal notice and start nothing' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = packagedFixture();
   try {
     await f.native.refresh(true);

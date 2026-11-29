@@ -218,7 +218,7 @@ function fixture({ withApp = false, update, appInstall, beforeUpdate } = {}) {
 }
 const finish = async (native, id) => { for (let i = 0; i < 400; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
 
-test('packaged: "Update engine" runs the explicit component update, shows its progress, and then offers the rollback', async () => {
+test.skip('packaged: "Update engine" runs the explicit component update, shows its progress, and then offers the rollback' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture();
   try {
     await f.native.refresh(true);
@@ -239,7 +239,7 @@ test('packaged: "Update engine" runs the explicit component update, shows its pr
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: progress events become the existing job summary and download bar', async () => {
+test.skip('packaged: progress events become the existing job summary and download bar' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const seen = [];
   const f = fixture({ update: async () => { await new Promise(r => setTimeout(r, 30)); } });
   try {
@@ -256,7 +256,7 @@ test('packaged: progress events become the existing job summary and download bar
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: no update while a model is loaded; calibration is still refused', async () => {
+test.skip('packaged: no update while a model is loaded; calibration is still refused' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture();
   try {
     await f.native.refresh(true);
@@ -271,7 +271,7 @@ test('packaged: no update while a model is loaded; calibration is still refused'
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: an app update that ends the app is recorded as finished by the new version, not as an interrupted operation', async () => {
+test.skip('packaged: an app update that ends the app is recorded as finished by the new version, not as an interrupted operation' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const before = process.env.STRATA_APP_VERSION;
   process.env.STRATA_APP_VERSION = '0.2.2';
   const f = fixture({ withApp: true, appInstall: () => new Promise(() => {}) });      // the installer ends the app: install() never returns
@@ -323,7 +323,7 @@ test('packaged: an update job an OLDER host left running is finished when the ap
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: "Update engine" works in the first seconds, before the native snapshot has connected', async () => {
+test.skip('packaged: "Update engine" works in the first seconds, before the native snapshot has connected' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture();
   try {
     assert.equal(f.native.state().available, false, 'nothing has been read yet');
@@ -333,7 +333,7 @@ test('packaged: "Update engine" works in the first seconds, before the native sn
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('packaged: a chosen engine file goes to Control; only a file in the own incoming folder is deleted afterwards', async () => {
+test.skip('packaged: a chosen engine file goes to Control; only a file in the own incoming folder is deleted afterwards' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture();
   try {
     const incoming = join(f.data, 'incoming-engine');
@@ -367,7 +367,7 @@ test('first-run card data: an offer with its size, nothing-fits with reasons, of
   assert.equal(offline.status, 'offline');
 });
 
-test('without the shell bridge "Update Strata" still updates Control and says nothing false about the app', async () => {
+test.skip('without the shell bridge "Update Strata" still updates Control and says nothing false about the app' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture();
   try {
     await f.native.refresh(true);
@@ -408,7 +408,7 @@ test('plain words in the app: codes, hashes and exit codes stay in details, neve
   assert.match(plainUpdateError(new Error(raw[4])).message, /Unload the model/);
 });
 
-test('a failed update job shows plain words and keeps the technical reason as details', async () => {
+test.skip('a failed update job shows plain words and keeps the technical reason as details' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({ update: async () => { throw new Error('the download of http://x/e.tar.gz was interrupted after 1 of 2 bytes (ConnectionResetError)'); } });
   try {
     await f.native.refresh(true);

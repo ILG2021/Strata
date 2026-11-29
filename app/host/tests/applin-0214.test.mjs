@@ -65,7 +65,7 @@ test('createControl tells the lock from a serving engine by the text, for both f
   await assert.rejects(serving.update({}), e => e.code === 'engine_serving');
 });
 
-test('the first-run Download waits for the lock the start-up check holds, then installs', async () => {
+test.skip('the first-run Download waits for the lock the start-up check holds, then installs' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({ update: async (_o, n) => { if (n < 3) throw new ControlError(LOCK, { exitCode: 7, code: 'update_busy' }); } });
   try {
     const started = f.native.operation('update-engine', { firstRun: true });
@@ -78,7 +78,7 @@ test('the first-run Download waits for the lock the start-up check holds, then i
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a lock that stays held ends with the lock words, after the wait', async () => {
+test.skip('a lock that stays held ends with the lock words, after the wait' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({ update: async () => { throw new ControlError(LOCK, { exitCode: 7, code: 'update_busy' }); } });
   try {
     const job = await finish(f.native, f.native.operation('update-engine', { firstRun: true }).id);
@@ -89,7 +89,7 @@ test('a lock that stays held ends with the lock words, after the wait', async ()
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a serving refusal is not retried', async () => {
+test.skip('a serving refusal is not retried' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({ update: async () => { throw new ControlError('app-1 is serving.', { exitCode: 7, code: 'engine_serving' }); } });
   try {
     const job = await finish(f.native, f.native.operation('update-engine', {}).id);
@@ -117,7 +117,7 @@ test('an engine version that failed its test start here is offered again with th
   assert.equal(skipped.engine.status, 'current');
 });
 
-test('the app\'s Update engine asks Control to try a held-back version again (--force)', async () => {
+test.skip('the app\'s Update engine asks Control to try a held-back version again (--force)', async () => {
   const f = fixture();
   try {
     const job = await finish(f.native, f.native.operation('update-engine', {}).id);
@@ -128,7 +128,7 @@ test('the app\'s Update engine asks Control to try a held-back version again (--
 
 // ------------------------------------------------------------------ item 2: a stale /tmp/.mount_* path
 
-test('the engine update repairs run-config paths of a gone AppImage mount before Control test-starts with it', async () => {
+test.skip('the engine update repairs run-config paths of a gone AppImage mount before Control test-starts with it' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const gone = '/tmp/.mount_StratappjGco/usr/lib/Strata/control';
   let seen = null;
   const f = fixture({ cfgExtra: { cwd: gone, args: ['--expert-profile', gone + '/data/expert-profile.bin', '--max-context', '32768'] },
@@ -166,7 +166,7 @@ test('an app update job the old host closed as "cancelled" is read as finished b
   } finally { if (before === undefined) delete process.env.STRATA_APP_VERSION; else process.env.STRATA_APP_VERSION = before; rmSync(root, { recursive: true, force: true }); }
 });
 
-test('closing the host during an app update leaves its job running (the next start settles it)', async () => {
+test.skip('closing the host during an app update leaves its job running (the next start settles it)' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const before = process.env.STRATA_APP_VERSION;
   process.env.STRATA_APP_VERSION = '0.2.14';
   const root = mkdtempSync(join(tmpdir(), 'strata-applin-close-'));
@@ -193,7 +193,7 @@ test('the first-run card names a newer Control in the feed, and nothing when the
   assert.equal(current.control, null);
 });
 
-test('the first-run Download with the Control: engine first, then Control, then the app switches to it while nothing runs', async () => {
+test.skip('the first-run Download with the Control: engine first, then Control, then the app switches to it while nothing runs' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({ reload: self => { self.control = { dir: '/new/control' }; self.version = '0.1.60.1'; return true; } });
   try {
     const job = await finish(f.native, f.native.operation('update-engine', { firstRun: true, withControl: true }).id);
@@ -202,7 +202,7 @@ test('the first-run Download with the Control: engine first, then Control, then 
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a Control update that fails on first run keeps the engine and the job; no switch', async () => {
+test.skip('a Control update that fails on first run keeps the engine and the job; no switch' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({ update: async options => { if (options.control) throw new Error('the package failed its check'); }, reload: () => true });
   try {
     const job = await finish(f.native, f.native.operation('update-engine', { firstRun: true, withControl: true }).id);
@@ -211,7 +211,7 @@ test('a Control update that fails on first run keeps the engine and the job; no 
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('without withControl (or from Settings) the engine update never touches Control', async () => {
+test.skip('without withControl (or from Settings) the engine update never touches Control' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({ reload: () => true });
   try {
     await finish(f.native, f.native.operation('update-engine', { firstRun: true }).id);

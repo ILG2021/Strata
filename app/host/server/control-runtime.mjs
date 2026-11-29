@@ -58,7 +58,8 @@ function newer(a, b) {
  * in that order. Returns null in a source checkout (the host then keeps its older paths).
  */
 export function findControl({ env = process.env, platform = process.platform, exists = existsSync, hostDir = resolve(HERE, '..'), components = null, requireInstaller = false } = {}) {
-  const updated = updatedControlDirectory({ env, platform, components });
+  // fork: the packaged app is one package - its own Control only, never one a component update left in the components folder
+  const updated = env.STRATA_PACKAGED === '1' ? null : updatedControlDirectory({ env, platform, components });
   const candidates = [{ dir: env.STRATA_CONTROL_DIR }, { dir: join(hostDir, '..', 'control') }, ...(updated ? [updated] : [])]
     .filter(c => c.dir).map(c => ({ ...c, dir: resolve(c.dir) }));
   let best = null;

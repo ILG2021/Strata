@@ -66,6 +66,7 @@ import { createNativeControl } from './native-control.mjs';
 import { connectOpenCode } from './opencode-connect.mjs';
 import { contentSecurityPolicy, foreignApiRequest, hostAllowed } from './request-guard.mjs';
 import { OFFLINE_ON, readOffline } from './network-mode.mjs';
+import { MANUAL_UPDATES } from './manual-updates.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -1055,6 +1056,7 @@ async function api(req, res, path, method, url) {
     const { status, body } = await listEngines(control);
     return json(res, status, body);
   }
+  if ((path === '/api/engines/use' || path === '/api/engines/remove') && method === 'POST' && process.env.STRATA_PACKAGED === '1') return error(res, 409, MANUAL_UPDATES);
   if ((path === '/api/engines/use' || path === '/api/engines/remove') && method === 'POST') {
     const { status, body } = await changeEngine(control, path.endsWith('/use') ? 'use' : 'remove', await readBody(req), { modelsRunning: () => native.state().instances.length > 0 });
     if (status === 200) Promise.resolve(native.refresh?.(true)).catch(() => { /* the next poll reads it */ });
@@ -1065,6 +1067,7 @@ async function api(req, res, path, method, url) {
     const kinds = ['update-engine', 'install-engine-file'];
     return json(res, 200, { job: native.state().jobs.filter(j => kinds.includes(j.kind)).slice(-1)[0] ?? null });
   }
+  if (path === '/api/engine/from-file' && method === 'POST' && process.env.STRATA_PACKAGED === '1') return error(res, 409, MANUAL_UPDATES);
   if (path === '/api/engine/from-file' && method === 'POST') {
     // The person chose an engine package in the page (the offline path). The bytes come here; Control checks and installs them.
     const name = String(req.headers['x-file-name'] ?? 'engine.tar.gz').replace(/[^A-Za-z0-9._-]/g, '_').slice(-120);
@@ -1075,7 +1078,8 @@ async function api(req, res, path, method, url) {
     await pipeline(req, createWriteStream(target, { mode: 0o600 }));
     return json(res, 202, native.operation('install-engine-file', { path: target }));
   }
-  // This fork: the packaged app updates only through its own signed updater (no signed feed; the engine ships inside the installer).
+  // Fork: no update check (StrataFork, its engine and Control are one package, installed and updated by hand: nothing is fetched from a release).
+  if (path === '/api/updates/check' && method === 'GET') return error(res, 410, MANUAL_UPDATES);
   if (path === '/api/updates/check' && method === 'GET' && readOffline(componentsDirectory())) return error(res, 409, OFFLINE_ON);
   if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck && appUpdater) return json(res, 200, await checkAppUpdates({ appUpdater, appVersion: process.env.STRATA_APP_VERSION || null, engineVersion: native.state().installed?.engine?.version ?? null }));
   if (path === '/api/updates/check' && method === 'GET') return json(res, 200, await checkUpdates({ appVersion:appVersionToShow(setupState().app.version,native.state().version), engineVersion:native.state().available?(native.state().installed?.engine?.version??null):(await engine.config()).engine.version }));

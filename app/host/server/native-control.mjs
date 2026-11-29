@@ -26,6 +26,7 @@ import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY,
 import { checkAndParseRunConfig, checkRunConfig, describeIssues } from './run-config-check.mjs';
 import { openTextFile } from './open-text-file.mjs';
 import { OFFLINE_ON } from './network-mode.mjs';
+import { MANUAL_UPDATES } from './manual-updates.mjs';
 import { markEngine, engineRefusal } from './engine-version.mjs';
 import { friendlyModelName } from './model-names.mjs';
 import { parseSaved as parseRoles, mirror as mirrorRoles } from './gpu-roles.mjs';
@@ -534,10 +535,12 @@ return {summary:result.summary??'Deleted',removed:result.plan?.gb??null};}
     A Qwen3.6 GGUF whose routed downs are IQ4_XS (Unsloth's UD-IQ3_S: 37 of 40 layers) leaves the engine's fused / int8 prompt kernels for the slow
     grouped ones on every layer (q36_prompt_path_ok). At the Load the person pressed, the file's header is read; when such downs are there they are
     rewritten once, keeping every 4-bit code (IQ4_XS -> IQ4_NL, Q4_K -> Q5_K), into <name>-fast.gguf beside it, and the run config names that file.
-    Local only (no network). The source file is kept. Any failure (no room, an error) is a line in the log and the load goes on with the file as it
+    Local only (no network). Setup's -compact.gguf is removed then (setup takes the -fast file as prepared); any other source file is kept. Any failure (no room, an error) is a line in the log and the load goes on with the file as it
     was. A file checked and found already fast is remembered in the run config (fast_checked), so the next load reads nothing. */
  const FAST_WORDS={check:'Checking the model file…',convert:'Optimizing the model file for faster prompts (once, a few minutes)…',loading:'Loading the model…'};
  function fastTarget(src){const name=basename(src);const stem=name.replace(/\.gguf$/i,'');return join(dirname(src),(stem.endsWith('-compact')?stem.slice(0,-'-compact'.length):stem)+'-fast.gguf');}
+ /* the file setup made and the fast one replaces (never a file of the person's own: only setup writes -compact.gguf), with setup's finish mark */
+ function dropCompact(model,src){if(!/-compact\.gguf$/i.test(src))return;for(const p of [src,src+'.done']){try{if(existsSync(p))unlinkSync(p);}catch(error){append(model,`Model file: ${basename(p)} could not be removed: ${error?.message??error}`);return;}}append(model,`Model file: ${basename(src)} removed (the optimized file is what the engine runs)`);}
  function withModelFile(config,from,to){const swap=list=>Array.isArray(list)?list.map(a=>a===from?to:a):list;const next={...config,args:swap(config.args),fast_checked:to};
   if(Array.isArray(config.args_written))next.args_written=swap(config.args_written);
   if(config.vision&&config.vision.model===from)next.vision={...config.vision,model:to};
@@ -556,7 +559,7 @@ return {summary:result.summary??'Deleted',removed:result.plan?.gb??null};}
    return keep;}
   const out=fastTarget(src);
   if(existsSync(out)){   // an earlier load wrote it: checked again, then used
-   try{const again=await control.fastRequantCheck(out);if(again?.code===0){const next=withModelFile(config,src,out);writeModelConfig(configFile,next);append(args.model,`Model file: using ${basename(out)} (the fast prompt formats)`);return {config:next};}}catch{/* convert again below */}
+   try{const again=await control.fastRequantCheck(out);if(again?.code===0){const next=withModelFile(config,src,out);writeModelConfig(configFile,next);append(args.model,`Model file: using ${basename(out)} (the fast prompt formats)`);dropCompact(args.model,src);return {config:next};}}catch{/* convert again below */}
   }
   let size=0;try{size=statSync(src).size;}catch{return keep;}
   const room=diskSpace(dirname(src));
@@ -567,7 +570,8 @@ return {summary:result.summary??'Deleted',removed:result.plan?.gb??null};}
     job.summary=`${FAST_WORDS.convert} ${Math.min(99,Math.floor(event.progress*100))}%`;emit();}});
    if(job.state!=='running')return keep;
    const next=withModelFile(config,src,out);writeModelConfig(configFile,next);
-   append(args.model,`Model file: ${got.converted} expert tensors converted for the fast prompt kernels in ${got.seconds} s (${basename(out)}; ${basename(src)} is kept)`+(got.slow?.length?`; layers still on the slow kernels: ${got.slow.join(', ')}`:''));
+   append(args.model,`Model file: ${got.converted} expert tensors converted for the fast prompt kernels in ${got.seconds} s (${basename(out)})`+(got.slow?.length?`; layers still on the slow kernels: ${got.slow.join(', ')}`:''));
+   dropCompact(args.model,src);
    job.summary=FAST_WORDS.loading;job.details=undefined;emit();
    return {config:next};
   }catch(error){
@@ -991,7 +995,7 @@ return {summary:result.summary??'Deleted',removed:result.plan?.gb??null};}
   const room=args.resourceProfile==='work';
   return withTuneConfig(directory,cfg,path=>autotuner.start(job,job.kind==='recheck'?'recheck':'tune',{configPath:path,presetId:args.presetId,mode:args.mode,use:args.use,goal:room?'room':'speed',leaveRam:room?20:0,allowSmallDifferences:args.allowSmallDifferences===true,name:args.name},{onProgress:p=>{job.summary=p.text??job.summary;emit();}}));
  }
- function operation(kind,args={}){if(!['install','load','pictures','benchmark','tune','autotune','recheck','calibrate','update-engine','update-strata','rollback','install-engine-file','remove','restart-models'].includes(kind))throw new Error('Choose a supported native operation.');if(['update-engine','update-strata','pictures'].includes(kind)&&offline())throw new Error(OFFLINE_ON);if(kind==='restart-models'&&!packaged)throw new Error('Choose a supported native operation.');if(!snapshot.available&&!(packaged&&(COMPONENT_KINDS.includes(kind)||kind==='restart-models')))throw new Error(snapshot.error??'Connect the native Strata installation first.');if(kind==='install'||kind==='load'){const refusal=engineRefusal(snapshot.catalog,args.model,snapshot.engineInfo);if(refusal)throw new Error(refusal);}return begin(kind,job=>kind==='install'?install(job,args):kind==='load'?loadEngine(job,args):kind==='pictures'?picturesOnly(job,args):kind==='benchmark'?benchmark(job,args):kind==='tune'?tune(job,args):kind==='autotune'||kind==='recheck'?autotune(job,args):kind==='remove'?removeModel(job,args):kind==='restart-models'?restartStopped(job):program(job,args),{guided:args.guided===true,model:args.model,...(args.family?{family:args.family}:{})});}
+ function operation(kind,args={}){if(COMPONENT_KINDS.includes(kind))throw new Error(MANUAL_UPDATES);if(!['install','load','pictures','benchmark','tune','autotune','recheck','calibrate','update-engine','update-strata','rollback','install-engine-file','remove','restart-models'].includes(kind))throw new Error('Choose a supported native operation.');if(['update-engine','update-strata','pictures'].includes(kind)&&offline())throw new Error(OFFLINE_ON);if(kind==='restart-models'&&!packaged)throw new Error('Choose a supported native operation.');if(!snapshot.available&&!(packaged&&(COMPONENT_KINDS.includes(kind)||kind==='restart-models')))throw new Error(snapshot.error??'Connect the native Strata installation first.');if(kind==='install'||kind==='load'){const refusal=engineRefusal(snapshot.catalog,args.model,snapshot.engineInfo);if(refusal)throw new Error(refusal);}return begin(kind,job=>kind==='install'?install(job,args):kind==='load'?loadEngine(job,args):kind==='pictures'?picturesOnly(job,args):kind==='benchmark'?benchmark(job,args):kind==='tune'?tune(job,args):kind==='autotune'||kind==='recheck'?autotune(job,args):kind==='remove'?removeModel(job,args):kind==='restart-models'?restartStopped(job):program(job,args),{guided:args.guided===true,model:args.model,...(args.family?{family:args.family}:{})});}
  /* ---- The models folder card (0.2.2): what a picked folder means, and the three choices. The copying is Control's (strata models move). ---- */
  const currentModelsFolder=()=>preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder)??null;
  const moveFile=()=>join(directory,'models-move.cancel');

@@ -61,7 +61,7 @@ test('Control is called with --stop-model only when the app asks for it', async 
   assert.ok(!seen[1].includes('--start-again'), 'starting again is the person\'s answer in the dialog, not an automatic flag');
 });
 
-test('a loaded model is stopped for the update only with the person\'s yes, and is then offered a start with the same settings', async () => {
+test.skip('a loaded model is stopped for the update only with the person\'s yes, and is then offered a start with the same settings', async () => {
   const f = fixture();
   try {
     await loaded(f);
@@ -93,7 +93,7 @@ test('a loaded model is stopped for the update only with the person\'s yes, and 
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a failed update leaves the old engine and still offers the model back, on the old engine', async () => {
+test.skip('a failed update leaves the old engine and still offers the model back, on the old engine' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({
     updateScript: async (options, { profile }) => {
       options.onEvent?.({ event: 'models', phase: 'stopping', models: [{ profile, name: 'Qwen', port: 8080, kind: 'profile', state: 'ready' }] });
@@ -115,7 +115,7 @@ test('a failed update leaves the old engine and still offers the model back, on 
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a failed update that never touched the model offers nothing', async () => {
+test.skip('a failed update that never touched the model offers nothing' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({ updateScript: async () => { throw new Error('Could not reach the update server (timed out).'); } });
   try {
     await loaded(f);
@@ -126,7 +126,7 @@ test('a failed update that never touched the model offers nothing', async () => 
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('a model the app did not start is never stopped: the update ends at the first event, before any download', async () => {
+test.skip('a model the app did not start is never stopped: the update ends at the first event, before any download' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture({
     updateScript: async (options, { profile }) => {
       options.onEvent?.({ event: 'models', phase: 'consent', models: [{ profile: 'launch-qwen', name: 'Qwen (port 8081)', port: 8081, kind: 'launch', state: 'ready' }] });
@@ -146,7 +146,7 @@ test('a model the app did not start is never stopped: the update ends at the fir
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('"Not now" forgets the offer; with nothing stopped there is nothing to start again', async () => {
+test.skip('"Not now" forgets the offer; with nothing stopped there is nothing to start again' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture();
   try {
     await loaded(f);
@@ -160,7 +160,7 @@ test('"Not now" forgets the offer; with nothing stopped there is nothing to star
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('with no model loaded the update behaves as before: no stop flag, no offer', async () => {
+test.skip('with no model loaded the update behaves as before: no stop flag, no offer' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, async () => {
   const f = fixture();
   try {
     await f.native.refresh(true);
@@ -174,7 +174,7 @@ test('with no model loaded the update behaves as before: no stop flag, no offer'
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('the dialog: warns naming the model, progress in plain words, the offer, the old-engine offer, and only Settings > About and the Models screen mount it', () => {
+test.skip('the dialog: warns naming the model, progress in plain words, the offer, the old-engine offer, and only Settings > About and the Models screen mount it' /* fork: no updates - StrataFork, its engine and Control are installed and updated by hand */, () => {
   const dialog = src('src/components/EngineUpdateDialog.tsx');
   assert.match(dialog, /args: \{ stopModel: true \}/);
   assert.match(dialog, /kind: 'restart-models'/);

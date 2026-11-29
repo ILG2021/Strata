@@ -196,35 +196,23 @@ jobs:
           npm --prefix app/host run build
           npm ci --prefix app/desktop --no-audit --no-fund
 
-      - name: Installer (signed for the app updater)
+      # Fork: no app updater (StrataFork is distributed and updated by hand), so no updater signature and no latest.json.
+      - name: Installer
         shell: pwsh
         working-directory: app/desktop
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'The repository secret TAURI_SIGNING_PRIVATE_KEY is not set (Settings -> Secrets and variables -> Actions).' }
-          $conf = Join-Path $env:RUNNER_TEMP 'updater.conf.json'
-          '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -Encoding utf8NoBOM $conf
-          npx tauri build --bundles nsis --config $conf
+          npx tauri build --bundles nsis
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      # latest.json is what installed apps read (plugins.updater.endpoints: .../releases/latest/download/latest.json).
-      # feed_tool.py checks the .sig against the public key in tauri.conf.json over the exact bytes before it writes the entry.
       - name: Release files
         shell: pwsh
         run: |
           $v = '${{ steps.version.outputs.version }}'
           $exe = Get-ChildItem app/desktop/src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' | Select-Object -First 1
-          if (-not $exe -or -not (Test-Path "$($exe.FullName).sig")) { throw 'No signed installer was made.' }
+          if (-not $exe) { throw 'No installer was made.' }
           New-Item -ItemType Directory -Force dist | Out-Null
           $name = "StrataFork-$v-windows-x64-nvidia-setup.exe"
           Copy-Item $exe.FullName "dist/$name"
-          Copy-Item "$($exe.FullName).sig" "dist/$name.sig"
-          python tools/packaging/feed_tool.py set-app-platform --app-json dist/latest.json --target windows-x86_64 --version $v `
-            --archive "dist/$name" --sig "dist/$name.sig" `
-            --url "https://github.com/${{ github.repository }}/releases/download/v$v/$name"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $sums = Get-ChildItem dist -File | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
           $sums | Set-Content -Encoding utf8NoBOM dist/SHA256SUMS.txt
           Get-ChildItem dist | Format-Table Name, Length

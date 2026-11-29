@@ -97,5 +97,7 @@ export function AboutVersions() {
     const app = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));
     const engineVersion = useStore(s => s.engine?.engine.version);
     const engine = shownEngineVersion(native, engineVersion);
-    return <p className="settings-about-version"><strong>{tr("Strata")} {app ?? ''}</strong>{engine ? <span className="muted"> · {tr("Engine")} {engine}</span> : null}</p>;
+    // fork: the engine is part of the app (one package, one version): only the app's version is shown
+    void engine;
+    return <p className="settings-about-version"><strong>StrataFork {app ?? ''}</strong></p>;
 }

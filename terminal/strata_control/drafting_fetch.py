@@ -239,6 +239,8 @@ def tuned_from_feed(*, feed: str | None = None, backend: str | None = None, size
     want_sha = pin.sha256 if sha256 is None else sha256
     want_name = name or pin.name
     source = _feed_source(feed)
+    if not source:                                        # fork: no update feed (nothing to reach): the standard drafter
+        return None
     last, state_file = _accepted_sequence(components)
     try:
         loaded = feedmod.fetch(source, signing.load_trusted_keys(), timeout=FEED_TIMEOUT, channel="stable", last_sequence=last)

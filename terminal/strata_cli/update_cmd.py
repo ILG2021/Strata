@@ -32,7 +32,9 @@ from pathlib import Path
 
 #: Where the feed is read when nothing else is set: the files of the latest GitHub release of ILG2021/Strata (the same folder the
 #: one-line installers use). Only a feed signed with a key in update_keys.json (or STRATA_UPDATE_TRUSTED_KEYS) is accepted.
-DEFAULT_FEED = "https://github.com/ILG2021/Strata/releases/latest/download/strata-feed.json"
+# fork: no update feed - StrataFork, its engine and Control are one package, installed and updated by hand; a feed is used only when named
+# (--feed / STRATA_UPDATE_FEED, a test setup)
+DEFAULT_FEED = ""
 ENV_FEED = "STRATA_UPDATE_FEED"
 
 ENV_APP_VERSION = "STRATA_APP_VERSION"
@@ -40,6 +42,8 @@ ENV_APP_VERSION = "STRATA_APP_VERSION"
 
 def default_feed() -> str:
     """DEFAULT_FEED for this machine: a Linux ARM64 machine (the DGX Spark) reads strata-feed-linux-aarch64.json from the same release."""
+    if not DEFAULT_FEED:
+        return ""
     from strata_control import feed as feedmod
     return DEFAULT_FEED.rsplit("/", 1)[0] + "/" + feedmod.feed_name()
 
@@ -356,6 +360,14 @@ def run(a) -> int:
         trusted = signing.load_trusted_keys()
         ctx.trusted = trusted
         ctx.source = _feed_source(a, root)
+        if not ctx.source:
+            message = ("StrataFork is updated by installing a new version by hand: there is no update feed to read "
+                       "(--feed or STRATA_UPDATE_FEED names one for a test setup)")
+            if machine:
+                print(json.dumps({"schema_version": 1, "ok": False, "error": {"code": "no_feed", "message": message}}, ensure_ascii=False))
+            else:
+                print(f"strata: {message}", file=sys.stderr)
+            return 2
         if signing.extra_keys_in_effect() and not machine:
             print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
         if a.check:

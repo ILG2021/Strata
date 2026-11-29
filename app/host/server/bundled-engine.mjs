@@ -15,7 +15,7 @@
  */
 import { createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve, sep } from 'node:path';
 
@@ -29,6 +29,50 @@ export function compareVersions(a, b) {
 }
 
 const SHAPE_DIR = 'shapes';
+
+/** Fork: the same package - the same files with the same SHA-256 (a rebuild of one version is another package). */
+function sameFiles(a, b) {
+  const list = m => JSON.stringify([...(m?.files ?? [])].map(f => [String(f.path), String(f.sha256 ?? ''), Number(f.size ?? -1)]).sort());
+  return a?.version === b?.version && list(a) === list(b);
+}
+
+/** Fork: the engine is part of the app - after the installer's package is in place, every other engine package in the store is removed, so the
+ * store holds the one this app version shipped. Only in the app's own store (inside the install folder, the default): a per-user store an
+ * install that cannot write its folder falls back to is shared with an upstream Strata, whose engines are left alone. Never throws. */
+export async function pruneEngines(engineRoot, keep, { own = false, log = () => {} } = {}) {
+  const kept = new Set(Array.isArray(keep) ? keep : [keep]);
+  if (!own || !kept.size) return;
+  let entries = [];
+  try { entries = await readdir(engineRoot, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || kept.has(entry.name) || entry.name.startsWith('.')) continue;
+    if (!(await readManifest(join(engineRoot, entry.name)))) continue;   // only engine packages
+    try { await rm(join(engineRoot, entry.name), { recursive: true, force: true }); log(`engine ${entry.name}: removed (the app ships ${[...kept].join(', ')})`); }
+    catch (error) { log(`engine ${entry.name}: could not be removed: ${error?.message ?? error}`); }
+  }
+}
+
+/** Fork: Control runs the pinned engine package while it is usable (strata_control/engine_component.py pinned_folder, <components>/.updates/state.json
+ * engine.pinned), else the newest. The installer's package is pinned, so the engine that runs is the one this app version shipped. Never throws. */
+export async function pinEngine(components, folder, log = () => {}) {
+  if (!components || !folder) return;
+  const file = join(components, '.updates', 'state.json');
+  try {
+    let data = {};
+    try { data = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, '')) ?? {}; } catch { data = {}; }
+    if (typeof data !== 'object' || Array.isArray(data)) data = {};
+    const engine = typeof data.engine === 'object' && data.engine && !Array.isArray(data.engine) ? data.engine : {};
+    if (engine.pinned === folder) return;
+    data.engine = { ...engine, pinned: folder };
+    await mkdir(dirname(file), { recursive: true });
+    const temp = `${file}.${process.pid}.tmp`;
+    await writeFile(temp, JSON.stringify(data, null, 2) + '\n');
+    await rename(temp, file);
+    log(`bundled engine ${folder}: pinned (the engine this app version ships)`);
+  } catch (error) {
+    log(`bundled engine ${folder}: could not be pinned: ${error?.message ?? error}`);
+  }
+}
 const SHAPE_RE = /^[a-z][a-z0-9_]{1,21}[a-z0-9]$/;
 /** A shape's component id, as strata_control/shape_engine.component_id names it. */
 export function shapeComponentId(shape) {
@@ -334,6 +378,7 @@ async function installMainEngine({ bundleDir, components, platform = null, log =
     const engineRoot = join(components, 'engine');
     let last = { action: 'none' };
     const done = new Set();
+    const ours = new Set();   // fork: every package of this installer that is in place (the others are pruned after the loop)
     for (const { name, manifest } of packages) {
       const key = variantOf(manifest);
       if (done.has(key)) continue;
@@ -351,11 +396,13 @@ async function installMainEngine({ bundleDir, components, platform = null, log =
         }
       } catch { /* no engine folder yet */ }
       let repair = false;
-      if (newestInstalled && compareVersions(newestInstalled.version, manifest.version) >= 0) {
-        // an engine of the same version or newer is already there; only a damaged copy of this very package is put right
-        if (sameFolder && !(await packageIsWhole(join(engineRoot, name), sameFolder))) repair = true;
-        else { last = { action: 'kept', version: newestInstalled.version }; continue; }
-      }
+      // fork: the app and its engine are one package - the installer's own package is what runs, whatever other version is in the store (an
+      // upstream Strata's newer one, an older one): installed when it is not there, repaired when its copy is damaged, kept when it is whole
+      void newestInstalled;
+      if (sameFolder && sameFiles(sameFolder, manifest)) {
+        if (!(await packageIsWhole(join(engineRoot, name), sameFolder))) repair = true;
+        else { last = { action: 'kept', folder: join(engineRoot, name), version: manifest.version }; ours.add(name); await pinEngine(components, name, log); continue; }
+      } else if (sameFolder) repair = true;   // the same folder name with other contents: replaced by the installer's
       const source = join(bundleDir, name);
       if (!(await packageIsWhole(source, manifest, { deep: true }))) {
         last = { action: 'refused', reason: 'the engine inside the installer does not match its manifest' };
@@ -386,6 +433,13 @@ async function installMainEngine({ bundleDir, components, platform = null, log =
       }
       last = { action: repair ? 'repaired' : 'installed', folder: join(engineRoot, name), version: manifest.version };
       log(`bundled engine ${name}: ${last.action}`);
+      ours.add(name);
+      await pinEngine(components, name, log);
+    }
+    // fork: one engine, the app's own: the others go (only from the store inside the install folder)
+    if (ours.size) {
+      const own = resolve(components).toLowerCase().startsWith(resolve(dirname(bundleDir)).toLowerCase() + sep);
+      await pruneEngines(engineRoot, [...ours], { own, log });
     }
     return last;
   } catch (error) {
