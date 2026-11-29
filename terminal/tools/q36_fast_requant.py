@@ -14,12 +14,11 @@ int8 expert kernels do not take as a down (engine/src/kernels/cuda/i8_expert.cuh
                      Every 4-bit code is copied as it is; the 32-value block's scale d * (ls - 32) is rounded to fp16
                      (relative error <= 2^-11).  4.25 -> 4.5 bits a value.
   Q4_K   -> Q5_K     exact (Q5_K is Q4_K with one more bit, left 0; q36_mtp_requant.q4_k_to_q5_k).
-  IQ3_S  -> IQ4_NL   requantized (fork, 2026-11-29: mradermacher's Ornith-1.5-35B-A3B IQ3_S keeps every down as IQ3_S, which the engine
-                     cannot load as a down at all).  An IQ3_S value is db * m, db one scale per 32 values and m an odd integer in
-                     -15..15 (a 3-bit grid magnitude and a sign); each 32 values are written as IQ4_NL with the scale and codes that fit
-                     those exact values best (the 15 candidate scales of ggml's quantize_row_iq4_nl_impl, then the least-squares scale
-                     of the chosen codes).  Not bit-exact: IQ4_NL's 16 levels are finer than IQ3_S's, so what is added is small next to
-                     the IQ3_S rounding itself (the tests measure it).  3.44 -> 4.5 bits a value.  The note in the metadata says so.
+  IQ3_S  -> Q5_0     the same values (fork, 2026-11-29: mradermacher's Ornith-1.5-35B-A3B IQ3_S keeps every down as IQ3_S, which the
+                     engine cannot load as a down at all).  An IQ3_S value is db * m, db one scale per 32 values and m an odd integer
+                     in -15..15 (a 3-bit grid magnitude and a sign); Q5_0 is d * (q - 16) with one fp16 d per 32 values and q in 0..31,
+                     so d = db and q = m + 16: every integer is kept, only db is rounded to fp16 (relative error <= 2^-11, as for
+                     IQ4_XS above).  3.44 -> 5.5 bits a value.  (IQ4_NL cannot hold them: its 16 levels are not evenly spaced.)
 
 Nothing else changes: every other tensor is copied byte for byte, the metadata is kept (one entry, strata.q36.fast_requant,
 says what was converted; a key the file has twice - q36_mtp_requant's two passes each add strata.q36.mtp_requant - is
@@ -50,11 +49,10 @@ Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS = 12, 13, 14, 20, 23
 I8_GU = {16, 17, 18, 21, 22, 23, 29, 42, 12, 13, 14, 8}
 I8_D = {20, 42, 6, 8, 7, 13, 14}
 # what a down that has no route becomes (only value-keeping conversions)
-IQ3_S = 21
-DOWN_TO = {IQ4_XS: IQ4_NL, Q4_K: Q5_K, IQ3_S: IQ4_NL}
-LOSSY = {(IQ3_S, IQ4_NL)}                          # requantized, not a copy of the codes
+IQ3_S, Q5_0 = 21, 6
+DOWN_TO = {IQ4_XS: IQ4_NL, Q4_K: Q5_K, IQ3_S: Q5_0}
+HEAVY = {(IQ3_S, Q5_0)}                            # every value decoded through the grid: run in worker processes
 KEY = "strata.q36.fast_requant"
-REQUANT_MAX_REL = 0.12          # a requantized 256-value block: its RMS error against the IQ3_S values, relative to their RMS (the tests measure ~0.05)
 EXPERT_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 CHUNK = 64 << 20
 KVALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float32)
@@ -156,59 +154,27 @@ def dequant_iq3_s(raw: np.ndarray) -> np.ndarray:
     return (db[:, :, None] * m.astype(np.float32)).reshape(-1)
 
 
-# ---- IQ4_NL from those odd integers, by table: a 32-value block's m take 16 values (-15, -13, .., 15) and its largest-magnitude value
-# one of 16, so ggml's candidate scales (itry -7..7: inverse scale (itry + kvalues[0]) / max) and their nearest codes are tables
-_NL_TRIES = np.arange(-7, 8)
-_M_VALUES = np.arange(-15, 16, 2, dtype=np.float32)                   # bin b <-> m = 2b - 15
-
-
-def _nl_tables():
-    """For every signed block maximum (16) and try (15): the code of every bin, and its m * kvalue and kvalue^2."""
-    code = np.empty((16, _NL_TRIES.size, 16), np.uint8)
-    for i, mx in enumerate(_M_VALUES):
-        for j, itry in enumerate(_NL_TRIES):
-            inv = (itry + KVALUES[0]) / mx
-            code[i, j] = np.abs(_M_VALUES[:, None] * inv - KVALUES[None, :]).argmin(1)
-    kv = KVALUES[code]
-    return code, _M_VALUES[None, None, :] * kv, kv * kv
-
-
-_CODE, _QX, _Q2 = _nl_tables()
-# per block maximum: (16 bins, 2 x 15 tries) - a block's sums for every try are its bin counts times this (sum m * kv | sum kv^2)
-_QB = np.ascontiguousarray(np.concatenate([_QX.transpose(0, 2, 1), _Q2.transpose(0, 2, 1)], axis=2))
-
-
-def iq3_s_to_iq4_nl(raw: np.ndarray) -> np.ndarray:
-    """IQ3_S blocks (n, 110) -> IQ4_NL blocks (8n, 18): each 32 values requantized (see the module text)."""
+def iq3_s_to_q5_0(raw: np.ndarray) -> np.ndarray:
+    """IQ3_S blocks (n, 110) -> Q5_0 blocks (8n, 22: d, qh[4], qs[16]): d = db as fp16, q = m + 16 (ggml dequantize_row_q5_0: value j's
+    low 4 bits in qs[j] (j < 16) or qs[j - 16] >> 4, its 5th bit qh bit j)."""
     db, m = iq3_s_codes(raw)
     nb = db.size
-    m = m.reshape(nb, 32)
-    bins = ((m + 15) >> 1).astype(np.uint8)                                       # 0..15 (m odd in -15..15)
-    r = np.arange(nb)
-    # the block's largest-magnitude value with its sign (the first one on a tie, as ggml's loop)
-    mi = bins[r, np.abs(m).argmax(1)].astype(np.intp)
-    hist = np.empty((nb, 16), np.float32)
-    for k in range(16):
-        hist[:, k] = (bins == k).sum(1)
-    tries = _NL_TRIES.size
-    s = np.empty((nb, 2 * tries), np.float32)
-    for k in range(16):                                                           # blocks grouped by their maximum: one small product each
-        sel = np.nonzero(mi == k)[0]
-        if sel.size:
-            s[sel] = hist[sel] @ _QB[k]
-    sqx, sq2 = s[:, :tries], s[:, tries:]                                          # per try: sum m * kv, sum kv^2
-    with np.errstate(divide="ignore", invalid="ignore"):
-        score = np.where(sq2 > 0, sqx * sqx / sq2, -1.0)
-    best = score.argmax(1)
-    codes = _CODE[mi, best][r[:, None], bins]                                     # (nb, 32)
-    scale = np.where(sq2[r, best] > 0, sqx[r, best] / sq2[r, best], 0.0)
-    out = np.empty((nb, 18), np.uint8)
-    out[:, 0:2] = (db.reshape(-1) * scale).astype("<f2").view(np.uint8).reshape(-1, 2)
-    out[:, 2:18] = codes[:, 0:16] | (codes[:, 16:32] << 4)
+    q = (m.reshape(nb, 32) + 16).astype(np.uint8)                                 # 1..31
+    out = np.empty((nb, 22), np.uint8)
+    out[:, 0:2] = db.reshape(-1).astype("<f2").view(np.uint8).reshape(-1, 2)
+    out[:, 2:6] = np.packbits((q >> 4) & 1, axis=1, bitorder="little")           # bit j of the 32-bit qh: value j's high bit
+    out[:, 6:22] = (q[:, 0:16] & 0x0F) | ((q[:, 16:32] & 0x0F) << 4)
     return out
 
 
-ENCODE = {(IQ4_XS, IQ4_NL): (iq4_xs_to_iq4_nl, 136), (Q4_K, Q5_K): (q4_k_to_q5_k, 144), (IQ3_S, IQ4_NL): (iq3_s_to_iq4_nl, 110)}
+def dequant_q5_0(raw: np.ndarray) -> np.ndarray:
+    b = raw.reshape(-1, 22)
+    hi = np.unpackbits(np.ascontiguousarray(b[:, 2:6]), axis=1, bitorder="little").astype(np.int16)    # (n, 32)
+    lo = np.concatenate([b[:, 6:22] & 0x0F, b[:, 6:22] >> 4], 1).astype(np.int16)
+    return (_f16(b[:, 0:2])[:, None] * ((lo | (hi << 4)) - 16).astype(np.float32)).reshape(-1)
+
+
+ENCODE = {(IQ4_XS, IQ4_NL): (iq4_xs_to_iq4_nl, 136), (Q4_K, Q5_K): (q4_k_to_q5_k, 144), (IQ3_S, Q5_0): (iq3_s_to_q5_0, 110)}
 
 
 # --------------------------------------------------------------------------------------------- the plan
@@ -348,10 +314,8 @@ def run(src_path: pathlib.Path, out_path: pathlib.Path, progress=None) -> dict:
         if key not in last:
             order.append(key)
         last[key] = raw
-    def _one(n):
-        src = next(t.type_id for t in g.tensors if t.name == n)
-        return f"{n}: {GGML_TYPES[src]} -> {GGML_TYPES[p['convert'][n]]}" + (" (requantized)" if (src, p["convert"][n]) in LOSSY else "")
-    note = "; ".join(_one(n) for n in sorted(p["convert"]))
+    note = "; ".join(f"{n}: {GGML_TYPES[next(t.type_id for t in g.tensors if t.name == n)]} -> {GGML_TYPES[p['convert'][n]]}"
+                     for n in sorted(p["convert"]))
     last[KEY] = _kv_string(KEY, note)
     if KEY not in order:
         order.append(KEY)
@@ -373,7 +337,7 @@ def run(src_path: pathlib.Path, out_path: pathlib.Path, progress=None) -> dict:
     tmp = out_path.with_name(out_path.name + ".part")
     t0, done = time.time(), 0
     pool = None
-    if any((t.type_id, p["convert"][t.name]) in LOSSY for t in g.tensors if t.name in p["convert"]) and _workers() > 1:
+    if any((t.type_id, p["convert"][t.name]) in HEAVY for t in g.tensors if t.name in p["convert"]) and _workers() > 1:
         from concurrent.futures import ProcessPoolExecutor
         pool = ProcessPoolExecutor(max_workers=_workers())
     try:
@@ -411,7 +375,7 @@ def _write(src_path, tmp, g, head, kv, order, infos, layout, align, total, pool,
                     out.write(buf)
                     left -= len(buf)
             elif _convert_tensor(src, g.data_start + t.offset, t.type_id, new_type, nb_src, out,
-                                 pool if (t.type_id, new_type) in LOSSY else None) != nb_dst:
+                                 pool if (t.type_id, new_type) in HEAVY else None) != nb_dst:
                 raise ValueError(f"{t.name}: the converted size is not {nb_dst} bytes")
             done += nb_src
             if progress:
@@ -452,16 +416,16 @@ def verify(src_path: pathlib.Path, out_path: pathlib.Path, convert: dict, sample
                     tol = np.abs(x).max() * 2.0 ** -10 + 1e-30
                     if not np.all(np.abs(x - y) <= tol):
                         raise ValueError(f"check failed: {ta.name} block {int(i)} values differ by {np.abs(x - y).max()}")
-            if (ta.type_id, tb.type_id) == (IQ3_S, IQ4_NL):
+            if (ta.type_id, tb.type_id) == (IQ3_S, Q5_0):
                 n_super = na // 110
                 for i in rng.integers(0, n_super, size=samples):
                     fa.seek(a.data_start + ta.offset + int(i) * 110)
-                    fb.seek(b.data_start + tb.offset + int(i) * 8 * 18)
+                    fb.seek(b.data_start + tb.offset + int(i) * 8 * 22)
                     x = dequant_iq3_s(np.frombuffer(fa.read(110), np.uint8))
-                    y = dequant_iq4_nl(np.frombuffer(fb.read(8 * 18), np.uint8))
-                    rel = np.sqrt(np.mean((x - y) ** 2) / max(np.mean(x * x), 1e-30))
-                    if not rel < REQUANT_MAX_REL:
-                        raise ValueError(f"check failed: {ta.name} block {int(i)} requantized with relative RMS error {rel:.3f}")
+                    y = dequant_q5_0(np.frombuffer(fb.read(8 * 22), np.uint8))
+                    tol = np.abs(x).max() * 2.0 ** -10 + 1e-30
+                    if not np.all(np.abs(x - y) <= tol):
+                        raise ValueError(f"check failed: {ta.name} block {int(i)} values differ by {np.abs(x - y).max()}")
             # (Q4_K -> Q5_K is a byte copy into the new layout: q36_mtp_requant's tests hold it exact)
 
 

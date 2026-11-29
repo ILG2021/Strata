@@ -736,7 +736,7 @@ QWEN36_FILES = {
     "Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf": (32611711264, "35fce994cd36104a7dc1bd8a4bdf13778145664c00fdef6773aebc9246e5019c"),
     "Qwen3.6-35B-A3B-Q8_0.gguf": (37801097504, "c1283d8b80c3e38b2735ddbc9766d3b3126f44d6c484be419d4e101d09a76131"),
     # fork: Ornith-1.5-35B-A3B (a coding fine-tune of Qwen3.6-35B-A3B, ornith-ai, MIT), IQ3_S with its MTP block by mradermacher; its IQ3_S
-    # downs are requantized as IQ4_NL after the download (tools/q36_fast_requant.py: the engine cannot load an IQ3_S down)
+    # downs are written as Q5_0 after the download, the same values (tools/q36_fast_requant.py: the engine cannot load an IQ3_S down)
     "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf": (15615415264, "932479bd7baff2af54c8ffb67d087ed99407e04e76316cd6d1723e827cc52aec"),
     "mmproj-F16.gguf": (899283584, "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160"),
 }
@@ -764,7 +764,7 @@ OWN_PATH_FAMILIES = {
                                        # engine's fast prompt kernels; derived from the pinned `converted`, checked by the tool
                                        "fast": "Qwen3.6-35B-A3B-UD-IQ3_S-fast.gguf"},
                           # fork: Ornith-1.5-35B-A3B, the coding fine-tune of this model (ornith-ai, MIT): one 3-bit size, mradermacher's IQ3_S
-                          # with the MTP block; its IQ3_S downs become IQ4_NL after the download (requantized: the engine cannot load them)
+                          # with the MTP block; its IQ3_S downs become Q5_0 after the download (the same values: the engine cannot load them)
                           "Ornith-IQ3_S": {"about": "Ornith-1.5 coding fine-tune, 3-bit (IQ3_S); for 8 GB cards and 32 GB of RAM",
                                            "ram_gb": 24, "fast": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S-fast.gguf"}},
                "sha256": QWEN36_FILES,

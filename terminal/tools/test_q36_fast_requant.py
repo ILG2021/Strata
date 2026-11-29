@@ -55,15 +55,22 @@ class IQ3S(unittest.TestCase):
         b[:, 0:2] = rng.uniform(1e-4, 3e-3, 300).astype("<f2").view(np.uint8).reshape(-1, 2)
         np.testing.assert_array_equal(F.dequant_iq3_s(b), q.IQ3_S.dequantize_blocks(b.copy()).reshape(-1).astype(np.float32))
 
-    def test_requantized_within_the_bound(self):
+    def test_q5_0_keeps_every_value(self):
+        # gguf-py's own Q5_0 dequantizer reads what was written: the IQ3_S values, the fp16 rounding of db aside
+        q = F.gguf_quants()
         rng = np.random.default_rng(8)
         b = random_blocks(rng, 400, 110, [0])
         b[:, 0:2] = rng.uniform(1e-4, 3e-3, 400).astype("<f2").view(np.uint8).reshape(-1, 2)
-        x = F.dequant_iq3_s(b).reshape(-1, 256)
-        y = F.dequant_iq4_nl(F.iq3_s_to_iq4_nl(b)).reshape(-1, 256)
-        rel = np.sqrt(((x - y) ** 2).mean(1) / (x * x).mean(1))
-        self.assertLess(rel.max(), F.REQUANT_MAX_REL)
-        self.assertLess(rel.mean(), 0.08)
+        x = F.dequant_iq3_s(b).reshape(-1, 32)
+        q5 = F.iq3_s_to_q5_0(b)
+        self.assertEqual(q5.shape, (3200, 22))
+        y = q.Q5_0.dequantize_blocks(q5.copy()).reshape(-1, 32)
+        np.testing.assert_array_equal(y, F.dequant_q5_0(q5).reshape(-1, 32))
+        bound = np.abs(x).max(1, keepdims=True) * 2.0 ** -11
+        self.assertTrue(np.all(np.abs(x - y) <= bound + 1e-12))
+        # the integers themselves: q - 16 is the odd m of IQ3_S
+        db, m = F.iq3_s_codes(b)
+        np.testing.assert_array_equal(np.round(y / db.reshape(-1, 1).astype(np.float16).astype(np.float32)), m.reshape(-1, 32))
 
 
 class Formats(unittest.TestCase):
@@ -180,8 +187,8 @@ class WholeFile(unittest.TestCase):
             self.assertEqual(types["blk.0.ffn_down_exps.weight"], 13)
             self.assertEqual(types["blk.1.ffn_down_exps.weight"], 18)
 
-    def test_iq3_s_downs_are_requantized_in_worker_processes(self):
-        # mradermacher's Ornith IQ3_S: IQ3_S everywhere, the MTP block too; the downs become IQ4_NL (requantized), gate / up stay
+    def test_iq3_s_downs_become_q5_0_in_worker_processes(self):
+        # mradermacher's Ornith IQ3_S: IQ3_S everywhere, the MTP block too; the downs become Q5_0 (the same values), gate / up stay
         import os
         from unittest import mock
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STRATA_REQUANT_WORKERS": "2"}):
@@ -192,17 +199,16 @@ class WholeFile(unittest.TestCase):
             self.assertEqual(F.check(d / "out.gguf")[0], 0)
             b = GGUFFile(d / "out.gguf")
             types = {t.name: t.type_id for t in b.tensors}
-            self.assertEqual((types["blk.0.ffn_gate_exps.weight"], types["blk.0.ffn_down_exps.weight"]), (21, 20))
-            self.assertIn("blk.1.ffn_down_exps.weight: IQ3_S -> IQ4_NL (requantized)", b.metadata[F.KEY])
-            # the values: within the requantization's bound, and the same file from one process
+            self.assertEqual((types["blk.0.ffn_gate_exps.weight"], types["blk.0.ffn_down_exps.weight"]), (21, 6))
+            self.assertIn("blk.1.ffn_down_exps.weight: IQ3_S -> Q5_0", b.metadata[F.KEY])
+            # the values (the fp16 rounding of db aside), and the same file from one process
             a = GGUFFile(src)
             ra, rb = src.read_bytes(), (d / "out.gguf").read_bytes()
             ta = next(t for t in a.tensors if t.name == "blk.0.ffn_down_exps.weight")
             tb = next(t for t in b.tensors if t.name == "blk.0.ffn_down_exps.weight")
             x = F.dequant_iq3_s(np.frombuffer(ra[a.data_start + ta.offset:][:F._nbytes(21, ta.shape)], np.uint8)).reshape(-1, 256)
-            y = F.dequant_iq4_nl(np.frombuffer(rb[b.data_start + tb.offset:][:F._nbytes(20, tb.shape)], np.uint8)).reshape(-1, 256)
-            rel = np.sqrt(((x - y) ** 2).mean(1) / (x * x).mean(1))
-            self.assertLess(rel.max(), F.REQUANT_MAX_REL)
+            y = F.dequant_q5_0(np.frombuffer(rb[b.data_start + tb.offset:][:F._nbytes(6, tb.shape)], np.uint8)).reshape(-1, 256)
+            self.assertTrue(np.all(np.abs(x - y) <= np.abs(x).max(1, keepdims=True) * 2.0 ** -11 + 1e-12))
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"STRATA_REQUANT_WORKERS": "1"}):
             d2 = pathlib.Path(td)
             src2 = self.make(d2, [(21, 21, 21), (21, 21, 21)], dup_key=False)
