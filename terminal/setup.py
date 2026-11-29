@@ -727,7 +727,10 @@ OWN_PATH_FAMILIES = {
                           # last, so it is never the default where the other sizes were (the first size is the fallback)
                           "UD-IQ3_S": {"about": "3-bit (Unsloth Dynamic), the smallest; for 8 GB cards and 32 GB of RAM",
                                        "ram_gb": 24, "converted": "Qwen3.6-35B-A3B-UD-IQ3_S-compact.gguf",
-                                       "via": "Qwen3.6-35B-A3B-UD-IQ3_S-strata.gguf"}},
+                                       "via": "Qwen3.6-35B-A3B-UD-IQ3_S-strata.gguf",
+                                       # fork: then its IQ4_XS downs as IQ4_NL (tools/q36_fast_requant.py), the formats of the
+                                       # engine's fast prompt kernels; derived from the pinned `converted`, checked by the tool
+                                       "fast": "Qwen3.6-35B-A3B-UD-IQ3_S-fast.gguf"}},
                "sha256": QWEN36_FILES,
                # the engine's KV cache per context token: 10 attention layers + the MTP block, 2 KV heads x 256, K and
                # V in fp32 (strata-q36)
@@ -9864,9 +9867,17 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     ready = folder / conv if conv else gguf
     via = fam["models"][model].get("via")             # ... in two pinned steps: the download -> `via` (Q8_0 MTP block) -> `converted`
     mid = folder / via if via else None
+    fast_name = fam["models"][model].get("fast")       # fork: ... and then `fast` (the downs of the fast prompt kernels, q36_fast_requant)
+    fast = folder / fast_name if fast_name and not a.gguf_dir else None
+    fast_tool = ROOT / "tools" / "q36_fast_requant.py"
+
+    def fast_ok(p) -> bool:                            # derived, not pinned: the tool reads its header and finds nothing left to convert
+        return p is not None and p.exists() and fast_tool.exists() and subprocess.run(
+            [sys.executable, str(fast_tool), "--check", str(p)], capture_output=True).returncode == 0
+    fast_ready = fast_ok(fast)
     def have(p: Path) -> bool:                         # --gguf-dir: the person's own file has no finish mark; verify_sha256 checks and writes it
         return p.exists() and (done(p) or bool(a.gguf_dir))
-    if conv and ready.exists():                      # made earlier (its finish mark may be missing: its SHA-256 is checked below)
+    if fast_ready or (conv and ready.exists()):       # made earlier (its finish mark may be missing: its SHA-256 is checked below)
         left = 0
     elif mid is not None and mid.exists():             # the first step's file: only the second step is left
         left = fam["sha256"][conv][0] / 1e9
@@ -9914,35 +9925,55 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             p.with_name(p.name + ".done").unlink(missing_ok=True)
             say(f"  {p.name} removed ({why})")
 
-    if conv and ready.exists():
-        ok(f"{ready.name} already prepared" if have(ready) else f"{ready.name} found: checking its SHA-256 (a minute or two)")
+    if fast_ready:                                     # fork: the optimized file is there: nothing to download or convert
+        ok(f"{fast.name} already prepared (the fast prompt formats)")
+        for p in (gguf, mid, ready):
+            if p is not None and p != fast:
+                drop(p, f"{fast.name} is what the engine runs")
+        gguf = fast
     else:
-        if mid is not None and mid.exists():
-            ok(f"{mid.name} found: checking it, then its MTP block is made compact")
+        if conv and ready.exists():
+            ok(f"{ready.name} already prepared" if have(ready) else f"{ready.name} found: checking its SHA-256 (a minute or two)")
         else:
-            if have(gguf):
-                ok(f"{gguf.name} already downloaded")
+            if mid is not None and mid.exists():
+                ok(f"{mid.name} found: checking it, then its MTP block is made compact")
             else:
-                if a.gguf_dir:
-                    fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
-                download(fam["hf"] + gguf.name, gguf)
-            verify_sha256(gguf, *fam["sha256"][published], own=bool(a.gguf_dir))
-            if conv:
-                first = mid or ready
-                say(f"  Converting the file's MTP block for this engine (a few minutes, about "
-                    f"{fam['sha256'][first.name][0] / 1e9:.1f} GB written)")
-                run(requant + [str(gguf), str(first), "--force", "--mtp-format", "q8_0" if mid else "compact"])
-        if mid is not None:                            # the second step: the Q8_0 MTP block as Q4_K / Q5_K
-            verify_sha256(mid, *fam["sha256"][mid.name])
-            drop(gguf, f"the converted {mid.name} checks out")
-            say(f"  Making the MTP block compact (a few minutes, about {fam['sha256'][conv][0] / 1e9:.1f} GB written)")
-            run(requant + [str(mid), str(ready), "--force", "--recompact"])
-    if conv:
-        verify_sha256(ready, *fam["sha256"][conv])
-        drop(gguf, f"the converted {ready.name} is what the engine runs")
-        if mid is not None:
-            drop(mid, f"the compact {ready.name} is what the engine runs")
-        gguf = ready
+                if have(gguf):
+                    ok(f"{gguf.name} already downloaded")
+                else:
+                    if a.gguf_dir:
+                        fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
+                    download(fam["hf"] + gguf.name, gguf)
+                verify_sha256(gguf, *fam["sha256"][published], own=bool(a.gguf_dir))
+                if conv:
+                    first = mid or ready
+                    say(f"  Converting the file's MTP block for this engine (a few minutes, about "
+                        f"{fam['sha256'][first.name][0] / 1e9:.1f} GB written)")
+                    run(requant + [str(gguf), str(first), "--force", "--mtp-format", "q8_0" if mid else "compact"])
+            if mid is not None:                            # the second step: the Q8_0 MTP block as Q4_K / Q5_K
+                verify_sha256(mid, *fam["sha256"][mid.name])
+                drop(gguf, f"the converted {mid.name} checks out")
+                say(f"  Making the MTP block compact (a few minutes, about {fam['sha256'][conv][0] / 1e9:.1f} GB written)")
+                run(requant + [str(mid), str(ready), "--force", "--recompact"])
+        if conv:
+            verify_sha256(ready, *fam["sha256"][conv])
+            drop(gguf, f"the converted {ready.name} is what the engine runs")
+            if mid is not None:
+                drop(mid, f"the compact {ready.name} is what the engine runs")
+            gguf = ready
+        if conv and fast is not None:                  # fork: the converted file's IQ4_XS downs as IQ4_NL, then the engine runs that
+            need = ready.stat().st_size * 1.1 / 1e9
+            if free_gb(folder) < need + 1:
+                warn(f"not enough free disk space to optimize {ready.name} for faster prompts (~{need:.0f} GB): "
+                     "the app does it at the first load when there is room")
+            else:
+                say(f"  Converting the experts' IQ4_XS downs for the fast prompt kernels (a few minutes, about {need / 1.1:.1f} GB written)")
+                run([sys.executable, str(fast_tool), str(ready), str(fast)])
+                if fast_ok(fast):
+                    drop(ready, f"the optimized {fast.name} is what the engine runs")
+                    gguf = fast
+                else:
+                    warn(f"{fast.name} did not check out: the engine runs {ready.name}")
     ok(f"model file: {gguf}")
     if vision != "none" and fam.get("mmproj"):         # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
         mmproj = folder / fam["mmproj"]
