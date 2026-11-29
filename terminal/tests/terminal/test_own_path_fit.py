@@ -43,8 +43,8 @@ class PerToken(unittest.TestCase):
         self.assertIsNone(F.from_model_name(None))
         for name in ("qwen36",):
             self.assertEqual(setup.OWN_PATH_FAMILIES[name]["name"], F.FAMILY_NAME)
-            # fork: its own sizes (UD-IQ3_S, Ornith-IQ3_S) have no measured figures yet: no recommendation for them (None, as documented)
-            fork = ("UD-IQ3_S", "Ornith-IQ3_S")
+            # fork: its own sizes (UD-IQ3_S, Ornith-1.5-IQ3_S) have no measured figures yet: no recommendation for them (None, as documented)
+            fork = ("UD-IQ3_S", "Ornith-1.5-IQ3_S")
             self.assertEqual(sorted(m for m in setup.OWN_PATH_FAMILIES[name]["models"] if m not in fork), sorted(F.HYBRID_MIN_GIB))
             for m in fork:
                 self.assertIsNone(F.inputs(F.FAMILY_NAME, m))

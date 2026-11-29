@@ -745,7 +745,7 @@ OWN_PATH_FAMILIES = {
                "about": "35B mixture of experts with 3B active (256 experts, top-8): a smaller cousin of "
                         "Qwen3.8-Flash-Next with the same tokenizer",
                "hf": ByFile(hf("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), {"Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf": hf("mradermacher/Ornith-1.5-35B-A3B-MTP-i1-GGUF")}),
-               "file": ByModel("Qwen3.6-35B-A3B-{q}.gguf", {"Ornith-IQ3_S": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf"}), "tag": "qwen36-",
+               "file": ByModel("Qwen3.6-35B-A3B-{q}.gguf", {"Ornith-1.5-IQ3_S": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf"}), "tag": "qwen36-",
                "mmproj_hf": hf("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), "mmproj": "mmproj-F16.gguf",
                "name": "qwen3.6-35b-a3b", "license": "Apache 2.0: https://huggingface.co/Qwen/Qwen3.6-35B-A3B",
                # RAM: the engine keeps a copy of every expert in RAM when they do not all fit in VRAM (the hybrid mode),
@@ -765,7 +765,7 @@ OWN_PATH_FAMILIES = {
                                        "fast": "Qwen3.6-35B-A3B-UD-IQ3_S-fast.gguf"},
                           # fork: Ornith-1.5-35B-A3B, the coding fine-tune of this model (ornith-ai, MIT): one 3-bit size, mradermacher's IQ3_S
                           # with the MTP block; its IQ3_S downs become Q5_0 after the download (the same values: IQ3_S downs have no fast prompt route)
-                          "Ornith-IQ3_S": {"about": "Ornith-1.5 coding fine-tune, 3-bit (IQ3_S); for 8 GB cards and 32 GB of RAM",
+                          "Ornith-1.5-IQ3_S": {"about": "Ornith-1.5 coding fine-tune, 3-bit (IQ3_S); for 8 GB cards and 32 GB of RAM",
                                            "ram_gb": 24, "fast": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S-fast.gguf"}},
                "sha256": QWEN36_FILES,
                # the engine's KV cache per context token: 10 attention layers + the MTP block, 2 KV heads x 256, K and

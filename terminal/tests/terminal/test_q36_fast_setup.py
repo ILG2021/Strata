@@ -36,10 +36,10 @@ class FastFile(unittest.TestCase):
     def test_ornith_is_a_size_of_the_qwen36_family_from_its_own_repository(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("setup_for_test", ROOT / "setup.py")
-        self.assertIn('"Ornith-IQ3_S": {"about": "Ornith-1.5 coding fine-tune', SETUP)
+        self.assertIn('"Ornith-1.5-IQ3_S": {"about": "Ornith-1.5 coding fine-tune', SETUP)
         src = SETUP
         # the size's file and folder come from the tables, every other size from the family's pattern and folder
-        self.assertIn('"file": ByModel("Qwen3.6-35B-A3B-{q}.gguf", {"Ornith-IQ3_S": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf"})', src)
+        self.assertIn('"file": ByModel("Qwen3.6-35B-A3B-{q}.gguf", {"Ornith-1.5-IQ3_S": "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf"})', src)
         self.assertIn('"hf": ByFile(hf("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), {"Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf": hf("mradermacher/Ornith-1.5-35B-A3B-MTP-i1-GGUF")})', src)
         self.assertIn('"mradermacher/Ornith-1.5-35B-A3B-MTP-i1-GGUF": "a298048b9540a6ac95a22dcdfaf7d7037a6bc31f"', src)
         self.assertIn('"Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf": (15615415264, "932479bd7baff2af54c8ffb67d087ed99407e04e76316cd6d1723e827cc52aec")', src)
@@ -47,8 +47,8 @@ class FastFile(unittest.TestCase):
         ns: dict = {}
         exec(SETUP[SETUP.index("class ByModel(str):"):SETUP.index("        return self.table.get(other, str(self)) + other") +
                    len("        return self.table.get(other, str(self)) + other")], ns)
-        f = ns["ByModel"]("Qwen3.6-35B-A3B-{q}.gguf", {"Ornith-IQ3_S": "O.gguf"})
-        self.assertEqual((f.format(q="UD-IQ3_S"), f.format(q="Ornith-IQ3_S")), ("Qwen3.6-35B-A3B-UD-IQ3_S.gguf", "O.gguf"))
+        f = ns["ByModel"]("Qwen3.6-35B-A3B-{q}.gguf", {"Ornith-1.5-IQ3_S": "O.gguf"})
+        self.assertEqual((f.format(q="UD-IQ3_S"), f.format(q="Ornith-1.5-IQ3_S")), ("Qwen3.6-35B-A3B-UD-IQ3_S.gguf", "O.gguf"))
         h = ns["ByFile"]("https://x/u/", {"O.gguf": "https://x/m/"})
         self.assertEqual((h + "Q.gguf", h + "O.gguf"), ("https://x/u/Q.gguf", "https://x/m/O.gguf"))
         del spec
@@ -57,7 +57,7 @@ class FastFile(unittest.TestCase):
         # what setup actually builds: the file name, the address in mradermacher's repository, and the pin download() finds there
         import setup
         fam = setup.OWN_PATH_FAMILIES["qwen36"]
-        name = fam["file"].format(q="Ornith-IQ3_S")
+        name = fam["file"].format(q="Ornith-1.5-IQ3_S")
         url = fam["hf"] + name
         self.assertEqual(name, "Ornith-1.5-35B-A3B-MTP.i1-IQ3_S.gguf")
         self.assertIn("/mradermacher/Ornith-1.5-35B-A3B-MTP-i1-GGUF/resolve/a298048b9540a6ac95a22dcdfaf7d7037a6bc31f/", url)
