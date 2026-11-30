@@ -537,12 +537,14 @@ return {summary:result.summary??'Deleted',removed:result.plan?.gb??null};}
     rewritten once, keeping every 4-bit code (IQ4_XS -> IQ4_NL, Q4_K -> Q5_K), into <name>-fast.gguf beside it, and the run config names that file.
     Local only (no network). Setup's -compact.gguf is removed then (setup takes the -fast file as prepared); any other source file is kept. Any failure (no room, an error) is a line in the log and the load goes on with the file as it
     was. A file checked and found already fast is remembered in the run config (fast_checked), so the next load reads nothing. */
+ /* fork: the tool's checks grow (v2: Ornith's IQ3_S ssm_alpha / ssm_beta), so a mark an older tool left is checked again */
+ const FAST_CHECK_V=2;
  const FAST_WORDS={check:'Checking the model file…',convert:'Optimizing the model file for faster prompts (once, a few minutes)…',loading:'Loading the model…'};
  function fastTarget(src){const name=basename(src);const stem=name.replace(/\.gguf$/i,'');if(/-fast$/i.test(stem))return src;   // fork: an older -fast file the tool now converts further: in place (.part, checked, then replaced)
   return join(dirname(src),(stem.endsWith('-compact')?stem.slice(0,-'-compact'.length):stem)+'-fast.gguf');}
  /* the file setup made and the fast one replaces (never a file of the person's own: only setup writes -compact.gguf), with setup's finish mark */
  function dropCompact(model,src){if(!/-compact\.gguf$/i.test(src))return;for(const p of [src,src+'.done']){try{if(existsSync(p))unlinkSync(p);}catch(error){append(model,`Model file: ${basename(p)} could not be removed: ${error?.message??error}`);return;}}append(model,`Model file: ${basename(src)} removed (the optimized file is what the engine runs)`);}
- function withModelFile(config,from,to){const swap=list=>Array.isArray(list)?list.map(a=>a===from?to:a):list;const next={...config,args:swap(config.args),fast_checked:to};
+ function withModelFile(config,from,to){const swap=list=>Array.isArray(list)?list.map(a=>a===from?to:a):list;const next={...config,args:swap(config.args),fast_checked:to,fast_checked_v:FAST_CHECK_V};
   if(Array.isArray(config.args_written))next.args_written=swap(config.args_written);
   if(config.vision&&config.vision.model===from)next.vision={...config.vision,model:to};
   return next;}
@@ -551,12 +553,12 @@ return {summary:result.summary??'Deleted',removed:result.plan?.gb??null};}
   if(!packaged||String(config.arch||'').toLowerCase()!=='qwen35moe'||typeof control.fastRequantCheck!=='function')return keep;
   if(['0','off','no'].includes(String(process.env.STRATA_FAST_REQUANT??'').toLowerCase()))return keep;
   const argv=Array.isArray(config.args)?config.args:[];const at=argv.indexOf('--native');const src=at>=0?argv[at+1]:null;
-  if(!src||!/\.gguf$/i.test(src)||!existsSync(src)||config.fast_checked===src)return keep;
+  if(!src||!/\.gguf$/i.test(src)||!existsSync(src)||(config.fast_checked===src&&config.fast_checked_v===FAST_CHECK_V))return keep;
   job.summary=FAST_WORDS.check;job.details=undefined;emit();
   let checked;try{checked=await control.fastRequantCheck(src);}catch(error){append(args.model,`Model file check: ${error?.message??error}`);return keep;}
   if(job.state!=='running')return keep;
   if(checked?.code!==1){
-   if(checked?.code===0){const next={...config,fast_checked:src};try{writeModelConfig(configFile,next);return {config:next};}catch{return keep;}}
+   if(checked?.code===0){const next={...config,fast_checked:src,fast_checked_v:FAST_CHECK_V};try{writeModelConfig(configFile,next);return {config:next};}catch{return keep;}}
    return keep;}
   const out=fastTarget(src);
   if(existsSync(out)){   // an earlier load wrote it: checked again, then used

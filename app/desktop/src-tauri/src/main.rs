@@ -499,6 +499,9 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         .env("STRATA_REAL_ENGINE", "1")
         // the host leaves, after stopping what this app started, when this shell is gone (killed, crashed)
         .env("STRATA_EXIT_WITH_PARENT", "1")
+        // fork: the app's own version for About and the sidebar (without it the host showed Control's 0.1.68.1); set here so the
+        // window path gets it too, not only the Linux supervisor
+        .env("STRATA_APP_VERSION", env!("CARGO_PKG_VERSION"))
         // the host listens on the loopback address only, whatever the caller's environment says
         .env("STRATA_BIND", "127.0.0.1")
         .env("STRATA_SHUTDOWN_TOKEN", shutdown_token)
