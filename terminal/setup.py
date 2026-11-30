@@ -9913,6 +9913,13 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         return p is not None and p.exists() and fast_tool.exists() and subprocess.run(
             [sys.executable, str(fast_tool), "--check", str(p)], capture_output=True).returncode == 0
     fast_ready = fast_ok(fast)
+    if fast is not None and not fast_ready and fast.exists() and fast_tool.exists() and subprocess.run(
+            [sys.executable, str(fast_tool), "--check", str(fast)], capture_output=True).returncode == 1:
+        # fork: made by an older tool that left something the engine cannot load (Ornith's IQ3_S ssm_alpha / ssm_beta): converted
+        # in place (the tool writes .part, checks it, then replaces the file), not downloaded again
+        say(f"  Updating {fast.name} for this engine (a few minutes)")
+        run([sys.executable, str(fast_tool), str(fast), str(fast)])
+        fast_ready = fast_ok(fast)
     def have(p: Path) -> bool:                         # --gguf-dir: the person's own file has no finish mark; verify_sha256 checks and writes it
         return p.exists() and (done(p) or bool(a.gguf_dir))
     if fast_ready or (conv and ready.exists()):       # made earlier (its finish mark may be missing: its SHA-256 is checked below)

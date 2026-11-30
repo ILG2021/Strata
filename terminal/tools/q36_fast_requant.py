@@ -20,6 +20,12 @@ int8 expert kernels do not take as a down (engine/src/kernels/cuda/i8_expert.cuh
                      so d = db and q = m + 16: every integer is kept, only db is rounded to fp16 (relative error <= 2^-11, as for
                      IQ4_XS above).  3.44 -> 5.5 bits a value.  (IQ4_NL cannot hold them: its 16 levels are not evenly spaced.)
 
+And the small tensors the engine widens to f32 when it loads (q36_engine.cu upload_f32: the norms, the router, ssm_alpha /
+ssm_beta, ...), in a format it cannot widen: IQ3_S -> F32, the values as they are (mradermacher's Ornith IQ3_S stores
+ssm_alpha / ssm_beta so; 30 x 2 tensors of 2048 x 32, ~15 MB as F32).  The big matrices stay (the engine's MMVQ takes IQ3_S).
+
+The output may be the input file: the new file is written beside it (.part), checked, and only then replaces it.
+
 Nothing else changes: every other tensor is copied byte for byte, the metadata is kept (one entry, strata.q36.fast_requant,
 says what was converted; a key the file has twice - q36_mtp_requant's two passes each add strata.q36.mtp_requant - is
 kept once, its last value), and the conversion is deterministic, so every PC makes the same file from the same input.
@@ -52,6 +58,14 @@ I8_D = {20, 42, 6, 8, 7, 13, 14}
 IQ3_S, Q5_0 = 21, 6
 DOWN_TO = {IQ4_XS: IQ4_NL, Q4_K: Q5_K, IQ3_S: Q5_0}
 HEAVY = {(IQ3_S, Q5_0)}                            # every value decoded through the grid: run in worker processes
+F32 = 0
+# the tensors q36_engine.cu loads through upload_f32 (by name, without the blk.N. prefix), and the formats that function widens
+F32_LOADED = re.compile(r"^(?:blk\.\d+\.)?(?:attn_norm\.weight|post_attention_norm\.weight|ssm_alpha\.weight|ssm_beta\.weight|ssm_dt\.bias|"
+                        r"ssm_a|ssm_conv1d\.weight|ssm_norm\.weight|attn_q_norm\.weight|attn_k_norm\.weight|ffn_gate_inp\.weight|"
+                        r"ffn_gate_inp_shexp\.weight|nextn\.enorm\.weight|nextn\.hnorm\.weight|nextn\.shared_head_norm\.weight|"
+                        r"output_norm\.weight)$")
+F32_WIDENS = {0, 30, 1, 8, 11, 12, 13, 14, 23}       # F32, BF16, F16, Q8_0, Q3_K..Q6_K, IQ4_XS
+F32_FROM = {IQ3_S}                                   # what this tool widens for it
 KEY = "strata.q36.fast_requant"
 EXPERT_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 CHUNK = 64 << 20
@@ -174,7 +188,13 @@ def dequant_q5_0(raw: np.ndarray) -> np.ndarray:
     return (_f16(b[:, 0:2])[:, None] * ((lo | (hi << 4)) - 16).astype(np.float32)).reshape(-1)
 
 
-ENCODE = {(IQ4_XS, IQ4_NL): (iq4_xs_to_iq4_nl, 136), (Q4_K, Q5_K): (q4_k_to_q5_k, 144), (IQ3_S, Q5_0): (iq3_s_to_q5_0, 110)}
+def iq3_s_to_f32(raw: np.ndarray) -> np.ndarray:
+    """IQ3_S blocks (n, 110) -> their 256 n values as little-endian f32 (db * m: exact in f32)."""
+    return dequant_iq3_s(raw).astype("<f4")
+
+
+ENCODE = {(IQ4_XS, IQ4_NL): (iq4_xs_to_iq4_nl, 136), (Q4_K, Q5_K): (q4_k_to_q5_k, 144), (IQ3_S, Q5_0): (iq3_s_to_q5_0, 110),
+          (IQ3_S, F32): (iq3_s_to_f32, 110)}
 
 
 # --------------------------------------------------------------------------------------------- the plan
@@ -200,6 +220,9 @@ def plan(g: GGUFFile) -> dict:
         if m:
             roles.setdefault(int(m.group(1)), {})[m.group(2)] = t
     convert, slow = {}, []
+    for t in g.tensors:                                 # the small tensors the engine widens to f32 itself
+        if F32_LOADED.match(t.name) and t.type_id not in F32_WIDENS and t.type_id in F32_FROM:
+            convert[t.name] = F32
     for layer, r in sorted(roles.items()):
         gate, up, down = r.get("gate"), r.get("up"), r.get("down")
         if gate is None or up is None or down is None:
@@ -300,9 +323,7 @@ def _convert_tensor(src, offset: int, src_type: int, dst_type: int, nbytes: int,
 def run(src_path: pathlib.Path, out_path: pathlib.Path, progress=None) -> dict:
     """Write the converted file.  Returns {'converted': n, 'slow': [...], 'bytes': size, 'seconds': s}; nothing is written
     when there is nothing to convert ('converted': 0).  `progress(done_bytes, total_bytes)` is called as the copy goes."""
-    if out_path.resolve() == src_path.resolve():
-        raise ValueError("the output must be another file")
-    g = GGUFFile(src_path)
+    g = GGUFFile(src_path)                              # the output may be this file: .part is checked before it replaces it
     p = plan(g)
     if not p["convert"]:
         return {"converted": 0, "slow": p["slow"], "bytes": 0, "seconds": 0.0}
@@ -426,6 +447,13 @@ def verify(src_path: pathlib.Path, out_path: pathlib.Path, convert: dict, sample
                     tol = np.abs(x).max() * 2.0 ** -10 + 1e-30
                     if not np.all(np.abs(x - y) <= tol):
                         raise ValueError(f"check failed: {ta.name} block {int(i)} values differ by {np.abs(x - y).max()}")
+            if (ta.type_id, tb.type_id) == (IQ3_S, F32):     # small: every value, exactly
+                fa.seek(a.data_start + ta.offset)
+                fb.seek(b.data_start + tb.offset)
+                x = dequant_iq3_s(np.frombuffer(fa.read(na), np.uint8))
+                y = np.frombuffer(fb.read(nb), "<f4")
+                if not np.array_equal(x, y):
+                    raise ValueError(f"check failed: {ta.name} values differ")
             # (Q4_K -> Q5_K is a byte copy into the new layout: q36_mtp_requant's tests hold it exact)
 
 
@@ -448,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.check or a.out is None:
         code, info = check(a.src)
         print(json.dumps({"code": code, **info}) if a.json else
-              {0: "nothing to convert", 1: f"would convert {info.get('convert')} down tensors", 2: info.get("error")}[code])
+              {0: "nothing to convert", 1: f"would convert {info.get('convert')} tensors", 2: info.get("error")}[code])
         return code
     last = [0.0]
 

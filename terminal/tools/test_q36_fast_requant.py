@@ -102,15 +102,15 @@ class Formats(unittest.TestCase):
 class WholeFile(unittest.TestCase):
     E, FF, EMB = 2, 256, 512        # tiny: 2 experts, gate/up [512, 256, 2], down [256, 512, 2]
 
-    def make(self, d: pathlib.Path, layers, dup_key=True) -> pathlib.Path:
+    def make(self, d: pathlib.Path, layers, dup_key=True, small_iq3_s=False, name="in.gguf") -> pathlib.Path:
         rng = np.random.default_rng(3)
-        geom = {12: 144, 13: 176, 22: 82, 23: 136, 20: 18, 21: 110, 18: 98}
-        f16_at = {12: [0, 2], 13: [0, 2], 22: [0], 23: [0], 20: [0], 21: [0], 18: [0]}
+        geom = {12: 144, 13: 176, 22: 82, 23: 136, 20: 18, 21: 110, 18: 98, 6: 22}
+        f16_at = {12: [0, 2], 13: [0, 2], 22: [0], 23: [0], 20: [0], 21: [0], 18: [0], 6: [0]}
 
         def blocks(typ, n_vals):
             if typ == 23:
                 return iq4_xs_blocks(rng, n_vals // 256).tobytes()
-            be = 32 if typ == 20 else 256
+            be = 32 if typ in (20, 6) else 256
             return random_blocks(rng, n_vals // be, geom[typ], f16_at[typ]).tobytes()
 
         kv = [("general.architecture", 8, _s("qwen35moe")),
@@ -126,8 +126,11 @@ class WholeFile(unittest.TestCase):
             t.append((f"blk.{layer}.ffn_gate_exps.weight", [self.EMB, self.FF, self.E], g, blocks(g, n)))
             t.append((f"blk.{layer}.ffn_up_exps.weight", [self.EMB, self.FF, self.E], u, blocks(u, n)))
             t.append((f"blk.{layer}.ffn_down_exps.weight", [self.FF, self.EMB, self.E], dn, blocks(dn, n)))
+            if small_iq3_s:                             # mradermacher's Ornith: ssm_alpha / ssm_beta as IQ3_S, a big matrix as IQ3_S too
+                t.append((f"blk.{layer}.ssm_alpha.weight", [self.EMB, 32], 21, blocks(21, self.EMB * 32)))
+                t.append((f"blk.{layer}.ssm_out.weight", [self.EMB, self.EMB], 21, blocks(21, self.EMB * self.EMB)))
         t.append(("output_norm.weight", [self.EMB], 0, np.ones(self.EMB, "<f4").tobytes()))
-        p = d / "in.gguf"
+        p = d / name
         write_gguf(p, kv, t)
         return p
 
@@ -214,6 +217,35 @@ class WholeFile(unittest.TestCase):
             src2 = self.make(d2, [(21, 21, 21), (21, 21, 21)], dup_key=False)
             F.run(src2, d2 / "one.gguf")
             self.assertEqual((d2 / "one.gguf").read_bytes(), rb, "workers or not, the same bytes")
+
+    def test_iq3_s_tensors_the_engine_widens_become_f32_and_an_older_output_is_converted_in_place(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            src = self.make(d, [(21, 21, 21)], dup_key=False, small_iq3_s=True)
+            a = GGUFFile(src)
+            # what an older tool wrote: the downs done, ssm_alpha left as IQ3_S (the engine stopped at it)
+            p = F.plan(a)
+            self.assertEqual(p["convert"], {"blk.0.ffn_down_exps.weight": 6, "blk.0.ssm_alpha.weight": 0})
+            out = d / "x-fast.gguf"
+            F.run(src, out)
+            b = GGUFFile(out)
+            types = {t.name: t.type_id for t in b.tensors}
+            self.assertEqual((types["blk.0.ssm_alpha.weight"], types["blk.0.ssm_out.weight"]), (0, 21))   # the big matrix stays (MMVQ takes it)
+            ta = next(t for t in a.tensors if t.name == "blk.0.ssm_alpha.weight")
+            tb = next(t for t in b.tensors if t.name == "blk.0.ssm_alpha.weight")
+            ra, rb = src.read_bytes(), out.read_bytes()
+            x = F.dequant_iq3_s(np.frombuffer(ra[a.data_start + ta.offset:][:F._nbytes(21, ta.shape)], np.uint8))
+            y = np.frombuffer(rb[b.data_start + tb.offset:][:F._nbytes(0, tb.shape)], "<f4")
+            np.testing.assert_array_equal(x, y)
+            self.assertEqual(F.check(out)[0], 0)
+            # in place: an output that still has something to convert is rewritten under its own name (.part, checked, replaced)
+            old = self.make(d, [(21, 21, 6)], dup_key=False, small_iq3_s=True, name="old-fast.gguf")
+            self.assertEqual(F.plan(GGUFFile(old))["convert"], {"blk.0.ssm_alpha.weight": 0})
+            r = F.run(old, old)
+            self.assertEqual(r["converted"], 1)
+            self.assertEqual(F.check(old)[0], 0)
+            self.assertFalse((d / "old-fast.gguf.part").exists())
+            self.assertEqual(sorted(x.name for x in d.iterdir()), ["in.gguf", "old-fast.gguf", "x-fast.gguf"])
 
     def test_nothing_to_do_writes_nothing(self):
         with tempfile.TemporaryDirectory() as td:
