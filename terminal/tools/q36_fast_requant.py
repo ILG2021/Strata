@@ -420,9 +420,10 @@ def verify(src_path: pathlib.Path, out_path: pathlib.Path, convert: dict, sample
             if ta.name not in convert:
                 if tb.type_id != ta.type_id or na != nb:
                     raise ValueError(f"check failed: {ta.name} changed")
-                for pos in rng.integers(0, max(1, na - 4096), size=4):     # spot bytes
+                n = min(4096, na)                              # spot bytes, inside the tensor (a small one, ssm_a's 128 bytes, is read
+                for pos in rng.integers(0, na - n + 1, size=4):  # whole: 4096 bytes ran into the next, converted tensor)
                     fa.seek(a.data_start + ta.offset + int(pos)); fb.seek(b.data_start + tb.offset + int(pos))
-                    if fa.read(4096) != fb.read(4096):
+                    if fa.read(n) != fb.read(n):
                         raise ValueError(f"check failed: {ta.name} bytes differ")
                 continue
             if tb.type_id != convert[ta.name]:
