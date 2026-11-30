@@ -3,6 +3,13 @@
  * (0.1.45, the version of the Terminal). Showing Control's number as "Strata" made a tester report "Strata 0.1.45" for the 0.2.3 app.
  * Without a real app version (a source checkout reports 'dev') the other number is the best there is.
  */
+/** Fork: the app's version the host reports with the native state (the desktop shell's own) before the setup state's; Control's
+ * version (`native.version`, the engine's in this one-package app) is only the last fallback of appVersionLabel. */
+export function appVersionFirst(native: { appVersion?: string | null } | null | undefined, setupVersion: string | null | undefined): string | null | undefined {
+  const own = typeof native?.appVersion === 'string' && native.appVersion.trim() ? native.appVersion.trim() : null;
+  return own ?? setupVersion;
+}
+
 export function appVersionLabel(app: string | null | undefined, control?: string | null): string | undefined {
   const real = (v: string | null | undefined) => (typeof v === 'string' && v.trim() && v.trim().toLowerCase() !== 'dev' ? v.trim() : undefined);
   return real(app) ?? real(control) ?? (typeof app === 'string' && app.trim() ? app.trim() : undefined);

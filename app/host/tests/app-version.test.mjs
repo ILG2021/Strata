@@ -38,3 +38,19 @@ test('the sidebar and updates view format and display the release version badge 
   assert.match(sidebar, /releaseVersionBadge\(/);
   assert.match(updates, /releaseVersionBadge\(/);
 });
+
+test('fork: About shows the app version the host passes with the native state, not Control\'s (the engine\'s 0.1.68.1)', async () => {
+  const { build } = await import('esbuild');
+  const out = await build({ stdin: { contents: "export * from './src/lib/app-version';", resolveDir: process.cwd() }, bundle: true, write: false, platform: 'node', format: 'esm' });
+  const { appVersionFirst, appVersionLabel, releaseVersionBadge } = await import(`data:text/javascript;base64,${Buffer.from(out.outputFiles[0].text).toString('base64')}`);
+  const native = { appVersion: '1.0.11', version: '0.1.68.1' };
+  // the packaged app has no setup state: before, the label fell back to Control's version
+  assert.equal(releaseVersionBadge(appVersionLabel(appVersionFirst(native, undefined), native.version)), 'v1.0.11');
+  assert.equal(appVersionLabel(appVersionFirst({ version: '0.1.68.1' }, '1.0.11'), '0.1.68.1'), '1.0.11');
+  assert.equal(appVersionLabel(appVersionFirst({ appVersion: ' ' }, 'dev'), '0.1.68.1'), '0.1.68.1');   // a source checkout: as before
+  const host = await readFile(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
+  assert.match(host, /appVersion:thisAppVersion\(\),version:packaged\?\(control\.version\?\?null\)/);
+  for (const f of ['../src/app/Sidebar.tsx', '../src/components/SettingsUpdates.tsx', '../src/lib/update-check.ts']) {
+    assert.match(await readFile(new URL(f, import.meta.url), 'utf8'), /appVersionFirst\(native, useStore\(s => s\.setup\?\.app\.version\)\)/, f);
+  }
+});

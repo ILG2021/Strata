@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useStore } from './store';
 import { useNative } from './native';
-import { appVersionLabel } from './app-version';
+import { appVersionFirst, appVersionLabel } from './app-version';
 import { shownEngineVersion } from './engine-version';
 import { readUpdateCache, saveUpdateCache, type InstalledVersions } from './update-cache';
 import type { UpdateCheckResult } from './types';
@@ -10,7 +10,7 @@ import type { UpdateCheckResult } from './types';
 export function useInstalledVersions(): InstalledVersions {
   const native = useNative();
   const engineVersion = useStore(s => s.engine?.engine.version);
-  const appVersion = appVersionLabel(useStore(s => s.setup?.app.version), native?.version);
+  const appVersion = appVersionLabel(appVersionFirst(native, useStore(s => s.setup?.app.version)), native?.version);
   return { appVersion: appVersion ?? null, engineVersion: shownEngineVersion(native, engineVersion) ?? null, controlVersion: native?.version ?? null };
 }
 
