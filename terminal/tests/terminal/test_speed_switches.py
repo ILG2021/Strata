@@ -24,9 +24,10 @@ ENV = {      # what each switch writes outside its default
     "faster_12gb_nvidia": {"STRATA_ROUTE_PRIOR": "1.5"},
     "faster_radeon_9000": {"STRATA_PCIE_FRAC_DEFAULT": "old"},
     "route_tail_skip": {"STRATA_ROUTE_TAIL_SKIP": "7"},          # 0.2.16: a choice; 0.2.17: Off by default, On = 7 (test_tail_skip_choice.py)
+    "q36_flag_handoff": {"STRATA_Q36_HOST_WAIT": "1"},           # fork: Qwen3.6's hybrid flag hand-off, on by default; Off = the host waits per layer
     "qwen_defaults_026": {"STRATA_DEFAULTS": "026"},         # the Terminal's troubleshooting switch: not in the app
 }
-DEFAULT = {"faster_long_prompts": "off", "faster_12gb_nvidia": "off", "faster_radeon_9000": "on", "route_tail_skip": "off", "qwen_defaults_026": "off"}
+DEFAULT = {"faster_long_prompts": "off", "faster_12gb_nvidia": "off", "faster_radeon_9000": "on", "route_tail_skip": "off", "q36_flag_handoff": "on", "qwen_defaults_026": "off"}
 RTX3060 = {"name": "NVIDIA GeForce RTX 3060", "vendor": "nvidia", "arch": "86", "vram_gb": 12.0}
 RTX4070S = {"name": "NVIDIA GeForce RTX 4070 SUPER", "vendor": "nvidia", "arch": "89", "vram_gb": 12.0}
 RTX4060TI16 = {"name": "NVIDIA GeForce RTX 4060 Ti 16GB", "vendor": "nvidia", "arch": "89", "vram_gb": 16.0}
@@ -90,7 +91,7 @@ class Contract(unittest.TestCase):
         self.assertEqual(ids(QWEN, [{**RTX3060, "usable": False}]), ["faster_long_prompts"])
         self.assertEqual(ids({**QWEN, "backend": "hip"}, [{"name": "AMD Radeon RX 7700 XT", "vendor": "amd", "arch": "gfx1101", "vram_gb": 12.0}]), ["faster_long_prompts"], "not a Radeon")
         self.assertEqual(ids({**QWEN, "backend": "sycl"}, [RTX3060]), [], "not a CUDA build")
-        self.assertEqual(ids(QWEN36, [RTX3060]), [], "Qwen3.6-35B-A3B: the routing needs 512 experts")
+        self.assertEqual(ids(QWEN36, [RTX3060]), ["q36_flag_handoff"], "Qwen3.6-35B-A3B: the routing needs 512 experts (only its own flag hand-off row)")
         self.assertEqual(ids(QWEN, [{"name": "GeForce RTX 3060", "vram_gb": 12.0}]), ["faster_long_prompts", "faster_12gb_nvidia"], "no vendor reported: the name decides")
         self.assertEqual(ids(QWEN, [{"name": "Mystery card", "vram_gb": 12.0}]), ["faster_long_prompts"])
 
@@ -127,13 +128,27 @@ class Contract(unittest.TestCase):
 
     def test_faster_long_prompts_is_for_qwen38_flash_next_only(self):
         """KVA was measured on the 48-layer / 512-expert Flash-Next shape and the engine declines other shapes: no row for Qwen3.6-35B-A3B (arch qwen35moe) or DeepSeek."""
-        self.assertEqual(ids(QWEN36, [RTX]), [], "Qwen3.6-35B-A3B on CUDA: no KVA row")
+        self.assertEqual(ids(QWEN36, [RTX]), ["q36_flag_handoff"], "Qwen3.6-35B-A3B on CUDA: no KVA row (its own flag hand-off row only)")
         self.assertEqual(ids({**QWEN36, "backend": "hip"}, [RX7900]), [], "on HIP too")
         self.assertEqual(ids({**QWEN36, "backend": "hip"}, [R9700]), ["faster_radeon_9000"], "the Radeon switch is not tied to the model's shape")
         for family in ("qwen3.8-flash-next-iq3_s", "swift-1.5-iq3_s", "qwen3.8-flash-next-coder-iq3_s", "qwen3.8-flash-next-unsloth-ud-q4_k_xl",
                        "qwen3.8-flash-next-gyro-gyro-s", "qwen3.8-flash-next-nvfp4-nvfp4"):
             self.assertEqual(ids({**QWEN, "model_name": family}, [RTX]), ["faster_long_prompts"], family)
         self.assertEqual(ids(DEEPSEEK, [RTX]), [])
+
+    def test_the_q36_flag_handoff_is_on_by_default_for_qwen36_on_cuda_only(self):
+        """fork: Qwen3.6-35B-A3B's hybrid layers hand off through mapped flags unless STRATA_Q36_HOST_WAIT=1 (Off)."""
+        sw = W.BY_ID["q36_flag_handoff"]
+        self.assertEqual(sw.default, "on")
+        self.assertFalse(sw.terminal_only)
+        self.assertTrue(W.is_on({}, sw), "a default launch carries nothing and runs the flags")
+        self.assertEqual(W.set_switch({"PATH": "/bin"}, sw, False), {"PATH": "/bin", "STRATA_Q36_HOST_WAIT": "1"})
+        self.assertEqual(W.set_switch({"STRATA_Q36_HOST_WAIT": "1"}, sw, True), {})
+        self.assertIn("q36_flag_handoff", ids(QWEN36, [RTX]))
+        self.assertIn("q36_flag_handoff", ids({**QWEN36, "model_name": "qwen36-ornith-1.5-iq3_s"}, [RTX3060]), "Ornith is a size of the family")
+        self.assertNotIn("q36_flag_handoff", ids({**QWEN36, "backend": "hip"}, [R9700]), "the HIP engine keeps the host wait")
+        self.assertNotIn("q36_flag_handoff", ids(QWEN, [RTX]), "Flash-Next has its own hand-off")
+        self.assertNotIn("q36_flag_handoff", ids(DEEPSEEK, [RTX]))
 
     def test_outside_the_default_and_back_is_the_identical_environment(self):
         env = {"PATH": "/bin", "STRATA_PREFILL": "2"}
@@ -191,7 +206,7 @@ class Terminal(unittest.TestCase):
         self.assertEqual(names(QWEN, [RTX3060]), ["STRATA_KVA", "STRATA_ROUTE_PRIOR", "STRATA_ROUTE_TAIL_SKIP", "STRATA_DEFAULTS"])
         self.assertEqual(names({**QWEN, "backend": "hip"}, [R9700]), ["STRATA_KVA", "STRATA_PCIE_FRAC_DEFAULT", "STRATA_ROUTE_TAIL_SKIP", "STRATA_DEFAULTS"])
         self.assertEqual(names({**QWEN, "backend": "sycl"}, [R9700]), ["STRATA_DEFAULTS"])
-        self.assertEqual(names(QWEN36, [RTX]), ["STRATA_ROUTE_TAIL_SKIP", "STRATA_DEFAULTS"])
+        self.assertEqual(names(QWEN36, [RTX]), ["STRATA_ROUTE_TAIL_SKIP", "STRATA_Q36_HOST_WAIT", "STRATA_DEFAULTS"])   # (fork: the q36 flag hand-off row)
 
     def test_the_qwen_0_2_6_row_in_the_advanced_table(self):
         rows = P.build_rows(None, QWEN["args"], None, QWEN["env"], None, {}, P.switch_params(W.applicable(QWEN, [RTX])))

@@ -59,6 +59,7 @@ export function speedSwitchApplies(id,{deepseek=false,backend=null,gpus=[],arch=
  if(id==='faster_12gb_nvidia')return !arch&&backend==='cuda'&&smallNvidia(gpus);   // the engine's routing needs the Flash-Next shape (512 experts, top-10) and a CUDA build
  if(id==='route_tail_skip')return backend==='cuda'||(backend==='hip'&&radeon9000(gpus));   // the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA and gfx1200/gfx1201 only
  if(id==='faster_radeon_9000')return backend==='hip'&&radeon9000(gpus);
+ if(id==='q36_flag_handoff')return arch==='qwen35moe'&&backend==='cuda';   // fork: the q36 engine path's hybrid flag hand-off (CUDA builds only)
  return false;
 }
 /** The switch is outside its default when every entry it writes is in the environment with its value; anything less or other (a hand-edited file, STRATA_KVA=0) is the default state and is left alone. */

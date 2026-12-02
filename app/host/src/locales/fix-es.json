@@ -72,5 +72,7 @@
  "fx85": "Abre «Detalles» para ver el motivo.",
  "fxec1": "Hay un motor más nuevo para este ordenador. Sus modelos y ajustes se conservan.",
  "fxec2": "Descargue primero los modelos en ejecución.",
-  "fx86": "Resume los mensajes anteriores para que la conversación vaya más rápido y vuelva a tener espacio"
+  "fx86": "Resume los mensajes anteriores para que la conversación vaya más rápido y vuelva a tener espacio",
+  "fx87": "Respuestas más rápidas cuando el modelo no cabe en la tarjeta gráfica",
+  "fx88": "Cuando parte del modelo se ejecuta en el procesador, la tarjeta gráfica y el procesador se pasan el trabajo sin detenerse a esperar, lo que hace las respuestas más rápidas. Las respuestas no cambian. Desactívalo para volver al modo anterior si el modelo se detiene o las respuestas salen mal."
 }

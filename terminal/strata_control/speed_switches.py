@@ -28,7 +28,7 @@ class Switch:
     label: str                    # the words the app shows
     effect: str                   # one plain sentence: what it does and what the other choice does
     env: tuple[tuple[str, str], ...]   # the environment entries written when the switch is NOT in its default state
-    only: str                     # "qwen-gpu" | "qwen-cuda-12gb" | "qwen-radeon-9000" | "qwen-any": where it applies
+    only: str                     # "qwen-gpu" | "qwen-cuda-12gb" | "qwen-radeon-9000" | "qwen36-cuda" | "qwen-any": where it applies
     default: str = "on"           # "on" | "off": what a launch without the entries does
     legacy: tuple[tuple[str, str], ...] = ()    # entries an earlier 0.2.7 test build wrote for the same state: they read as the switch being set, and are removed with it
     terminal_only: bool = False   # shown in the Terminal's Advanced table only, never in the app
@@ -66,6 +66,13 @@ SWITCHES: tuple[Switch, ...] = (
            choices=(("7", "On"),) + tuple((str(r), str(r)) for r in (1, 2, 3, 4, 5, 6, 8, 9)),
            choice_note="Lower numbers skip more parts and are faster; answers can change more. Only 7 has been measured.",
            choice_sets="set 7 to turn it on, or 1 to 9 to choose how much is skipped"),
+    # fork (StrataFork, 2026-12-02, owner): Qwen3.6-35B-A3B's hybrid layers hand off to the CPU pool through mapped flags (the engine's q36 path,
+    # k_hy_publish), so no host thread waits inside a forward and the decode steps run as CUDA graphs.  ON by default; Off writes STRATA_Q36_HOST_WAIT=1,
+    # the host waiting on an event in every hybrid layer as before.  CUDA builds only (the HIP engine keeps the host wait).
+    Switch("q36_flag_handoff", "Faster answers when the model does not fit on the graphics card",
+           "When part of the model runs on the processor, the graphics card and the processor no longer stop to wait for each other, "
+           "so answers are faster and stay the same. Turn off to go back if the model stops or answers go wrong.",
+           (("STRATA_Q36_HOST_WAIT", "1"),), "qwen36-cuda"),
     # (0.2.16: the "Picture reader" row, STRATA_VISION_TOWER=mtmd for llama.cpp's reader, is gone with llama.cpp's reader itself: Strata's own reader is the
     # only one.  A run config that still carries the entry starts as before; strata-vision no longer reads the name.)
     # Troubleshooting only, in the Terminal's Advanced table and nowhere else: every Qwen 0.2.7 default back to its 0.2.6 behaviour.
@@ -123,6 +130,9 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
         return not (cfg or {}).get("arch") and backend == "cuda" and _small_nvidia(gpus)
     if sw.only == "qwen-radeon-9000":
         return backend == "hip" and _radeon_9000(gpus)
+    if sw.only == "qwen36-cuda":
+        # fork: the q36 engine path (setup writes "arch": "qwen35moe" for Qwen3.6-35B-A3B and its Ornith size), CUDA builds only
+        return (cfg or {}).get("arch") == "qwen35moe" and backend == "cuda"
     if sw.only == "tail-skip":
         # the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA builds and on HIP gfx1200/gfx1201 only
         return backend == "cuda" or (backend == "hip" and _radeon_9000(gpus))

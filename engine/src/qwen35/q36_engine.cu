@@ -1237,6 +1237,79 @@ __global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss,
     if (!miss[e]) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) parts[(size_t) e * n + i] = cpu[(size_t) e * n + i];
 }
+
+// ---- the hybrid layers' hand-off through mapped flags (the default; STRATA_Q36_HOST_WAIT=1 keeps the host waiting on an
+// event in every layer, the way it was).  Ported from Flash-Next's verify window (src/core/verify.cpp flagA / flagB): the
+// GPU writes a hybrid layer's routing and input rows into mapped host memory and raises a publish flag; the engine's
+// hybrid service thread computes the entries without a VRAM slot on the CPU pool into mapped rows and raises a done
+// flag; the GPU waits for that flag and merges the rows straight from host memory.  No host thread blocks inside a
+// forward, so the decode, verify and MTP steps run as CUDA graphs again.  The sequence number lives on the device (a
+// graph replays the same launches), the flags only ever count up.  CUDA builds only (the HIP builds keep the host wait).
+#if defined(STRATA_Q36_CPU_POOL) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#define Q36_HY_FLAGS 1
+struct HyHdr {
+    uint32_t seq;
+    int32_t li, T, defer;
+};
+__device__ __forceinline__ unsigned long long q36_now_ns() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+/// ids [n_ent] and h [n_h] into the mapped copies, then (the last block) the header and *pub = ++seq.  d_seq = {seq, blocks done}.
+__global__ void k_hy_publish(const int32_t* __restrict__ ids, const float* __restrict__ h, int n_ent, int64_t n_h, int32_t* m_ids,
+                             float* m_h, uint32_t* d_seq, HyHdr* hdr, uint32_t* pub, int li, int T, int defer) {
+    volatile int32_t* const vi = m_ids;
+    volatile float* const vh = m_h;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n_ent; i += stride) vi[i] = ids[i];
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n_h; i += stride) vh[i] = h[i];
+    __threadfence_system();   // this thread's rows reach host memory before its block counts itself done
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t prev = atomicAdd(d_seq + 1, 1u);
+        if (prev == gridDim.x - 1) {   // every block's rows are out: the header, then the flag
+            volatile uint32_t* const vs = d_seq;
+            vs[1] = 0u;
+            const uint32_t seq = vs[0] + 1u;
+            vs[0] = seq;
+            volatile HyHdr* const vh2 = hdr;
+            vh2->li = li;
+            vh2->T = T;
+            vh2->defer = defer;
+            vh2->seq = seq;
+            __threadfence_system();
+            *(volatile uint32_t*) pub = seq;
+            __threadfence_system();
+        }
+    }
+}
+/// Spin until the service thread has answered the last publish (*done reaches d_seq[0]).  Bounded: after timeout_ns
+/// *err = 1 (mapped) and the forward goes on, so the stream never hangs; the host stops at its next hy_sync().
+__global__ void k_hy_wait(const uint32_t* done, const uint32_t* d_seq, uint32_t* err, unsigned long long timeout_ns) {
+    const uint32_t want = *(const volatile uint32_t*) d_seq;
+    const volatile uint32_t* const vd = done;
+    const unsigned long long t0 = q36_now_ns();
+    uint32_t it = 0;
+    while ((int32_t) (*vd - want) < 0) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+        __nanosleep(64);   // (sm_60 has no nanosleep: the wait spins)
+#endif
+        if ((++it & 255u) == 0u && q36_now_ns() - t0 > timeout_ns) {
+            *(volatile uint32_t*) err = 1u;
+            break;
+        }
+    }
+    __threadfence_system();
+}
+/// k_merge_cpu from the mapped rows (volatile: host memory the service thread wrote after the GPU last read it).
+__global__ void k_merge_cpu_mapped(float* parts, const float* cpu, const int32_t* miss, int n) {
+    const int e = blockIdx.x;
+    if (!((const volatile int32_t*) miss)[e]) return;
+    const volatile float* const src = cpu + (size_t) e * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) parts[(size_t) e * n + i] = src[i];
+}
+#endif
 /// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (cache rows ctx apart) into compact
 /// [kvh][P][HD] halves.  grid1(HKV * P * HD).
 __global__ void k_kv_f16(const float* kc, const float* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV) {
@@ -2267,6 +2340,23 @@ struct Engine {
     int stream_pos = 0;
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
     double hy_cpu_ms = 0;
+    // ---- the hybrid hand-off through mapped flags (k_hy_publish; place_experts decides, STRATA_Q36_HOST_WAIT=1 turns it off).
+    // h_ids / h_h / cpu_out / h_miss are mapped then, *_d their device addresses.
+    bool hy_flags = false;
+    int32_t *h_ids_d = nullptr, *h_miss_d = nullptr;
+    float *h_h_d = nullptr, *cpu_out_d = nullptr;
+    uint32_t *hy_pub = nullptr, *hy_done = nullptr, *hy_err = nullptr;          // mapped, host addresses
+    uint32_t *hy_pub_d = nullptr, *hy_done_d = nullptr, *hy_err_d = nullptr;    // ... their device addresses
+    void *hy_hdr = nullptr, *hy_hdr_d = nullptr;                                // HyHdr (mapped)
+    uint32_t* d_hy_seq = nullptr;                                               // device: {sequence, blocks done}
+    struct HyThread {
+        std::thread t;
+        std::atomic<bool> stop{false};
+        ~HyThread() {
+            stop.store(true, std::memory_order_release);
+            if (t.joinable()) t.join();
+        }
+    } hy_thr;
     // ---- S7: the tier, measured.  Flag off, every counter stays zero and nothing is printed.  A "hit" is a batch
     // entry whose expert card 1 held (its row is computed there); a "miss" is an entry card 1 held no expert for, so
     // the CPU pool took it.  Entries card 0's own slot holds never reach the tier and are in neither count.
@@ -2306,8 +2396,20 @@ struct Engine {
             if (!row_ids[li].empty())
                 for (int e = 0; e < n * Kp; ++e) hy[li].score[(size_t) row_ids[li][(size_t) e]] += 1.0;
     }
+    /// The flags: the stream drained (so every layer published so far has been served), and a timed-out wait reported.
+    void hy_sync() {
+        if (!hy_flags) return;
+        CK(cudaStreamSynchronize(st));
+        if (hy_err != nullptr && *(volatile uint32_t*) hy_err != 0u) {
+            std::fprintf(stderr, "strata-q36: the CPU side of a hybrid layer did not answer for 20 s (the flag hand-off); stopping. "
+                                 "Turn off \"Faster answers when the model does not fit on the graphics card\" in the model's Speed settings "
+                                 "(STRATA_Q36_HOST_WAIT=1) if this repeats\n");
+            std::exit(1);
+        }
+    }
     void after_rows(int n) {   // a decode step / verify window kept n rows: count them, rebalance at the boundary
         if (!m->hybrid) return;
+        hy_sync();   // (flags: the service thread has written row_ids / the scores once the forward is through)
         count_rows(n);
         if (pos % kRebalanceEvery == 0) {
             CK(cudaStreamSynchronize(st));
@@ -3541,7 +3643,13 @@ struct Engine {
             mm(L.sh_down, shh, sy, T);
         }
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
-        if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
+        if (hy_rows) {   // the CPU pool's experts (while the GPU runs the rest), merged
+#if defined(Q36_HY_FLAGS)
+            if (hy_flags) moe_hybrid_wait(T);
+            else
+#endif
+                moe_hybrid_cpu(li, T);
+        }
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
     }
@@ -3697,9 +3805,19 @@ struct Engine {
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k;
         const int64_t n_ent = (int64_t) T * Kp;
-        CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaEventRecord(ev_route, st));
+#if defined(Q36_HY_FLAGS)
+        if (hy_flags) {   // the routing and the rows to the service thread (it starts while the GPU runs the slots' experts)
+            const int64_t n_h = (int64_t) T * N;
+            const int blocks = (int) std::max<int64_t>(1, std::min<int64_t>(64, (n_h + 255) / 256));
+            k_hy_publish<<<blocks, 256, 0, st>>>(ids, h, (int) n_ent, n_h, h_ids_d, h_h_d, d_hy_seq, (HyHdr*) hy_hdr_d, hy_pub_d,
+                                                 (int) li, T, rows_deferred && li < m->layers.size() ? 1 : 0);
+        } else
+#endif
+        {
+            CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaEventRecord(ev_route, st));
+        }
         group_entries(L, hy[li].slot_of_d, T);
         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
         K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
@@ -3818,31 +3936,24 @@ struct Engine {
         tier_launch_ms += ms_since(t_launch);
         return n_peer;
     }
-    /// The CPU half: the entries without a slot on either card (ggml-cpu's arithmetic for the layer's formats), their
-    /// rows uploaded and merged into the entries' rows.  The second card's entries are launched first and land in the
-    /// same pinned rows, so this side is unchanged: it skips them and the upload waits on the peer's event.
-    void moe_hybrid_cpu(size_t li, int T) {
+    /// The CPU pool's share of hybrid layer li over T rows (h_ids / h_h hold its routing and input rows): the entries without
+    /// a VRAM slot (with the second card's, n_peer > 0: h_kind says who takes each entry) computed into cpu_out, h_miss
+    /// marking them; `defer`: the routing is kept in row_ids for after_rows() instead of counted now.  Returns the entries
+    /// it computed.  The host's own wait (moe_hybrid_cpu) and the flag service thread (hy_service) both run it.
 #if defined(STRATA_Q36_CPU_POOL)
+    int hy_jobs(size_t li, int T, bool defer, int n_peer) {
         namespace C = strata::kernels::cpu;
         const auto& g = m->g;
         const int N = (int) g.n_embd, Kp = (int) m->top_k;
         const int n_ent = T * Kp;
         Hy& H = hy[li];
         const Layer& L = layer_at((int) li);
-        while (cudaEventQuery(ev_route) == cudaErrorNotReady) {
-        }
         const auto t0 = Clock::now();
-        // --peer-device (S3): the second card's share of this layer, launched before the pool so the two run side by
-        // side; ev_xq is card 0's promise that xq holds this layer's image.
-        const bool peer_on = peer.comp != nullptr && li < m->layers.size();
-        if (peer_on) CK(cudaEventRecord(peer.ev_xq, st));
-        const int n_peer = peer_on ? peer_share(li, T) : 0;
         // the missed entries per expert (up to MAXT tokens per job)
         jobs.clear();
         std::vector<char> quantized((size_t) T, 0);
         int n_cpu = 0;
         std::map<int, size_t> open;   // expert -> its job with room
-        const bool defer = rows_deferred && li < m->layers.size();
         if (defer) {
             if (row_ids.size() < m->layers.size()) row_ids.resize(m->layers.size());
             row_ids[li].assign(h_ids, h_ids + n_ent);
@@ -3877,6 +3988,61 @@ struct Engine {
         hy_gpu += n_ent - n_cpu - n_peer;
         if (!jobs.empty()) pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
         hy_cpu_ms += ms_since(t0);
+        return n_cpu;
+    }
+#endif
+#if defined(Q36_HY_FLAGS)
+    /// The GPU's side of a hybrid layer's end with the flags: wait for the service thread, merge its rows from host memory.
+    void moe_hybrid_wait(int T) {
+        const int n_ent = T * (int) m->top_k;
+        k_hy_wait<<<1, 1, 0, st>>>(hy_done_d, d_hy_seq, hy_err_d, 20000000000ull);   // 20 s: only a hang ever gets there
+        k_merge_cpu_mapped<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, (int) m->g.n_embd);
+    }
+    /// The hybrid service thread: every layer the GPU publishes is computed on the CPU pool, then its done flag goes up.
+    /// It spins while layers keep coming and naps between requests (a decode step publishes every few hundred us).
+    void hy_service() {
+        uint32_t served = *(volatile uint32_t*) hy_pub;
+        auto busy = Clock::now();
+        while (!hy_thr.stop.load(std::memory_order_acquire)) {
+            const uint32_t pub = *(volatile uint32_t*) hy_pub;
+            if (pub != served) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                const volatile HyHdr* const hd = (const volatile HyHdr*) hy_hdr;
+                const int li = hd->li, T = hd->T, defer = hd->defer;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                (void) hy_jobs((size_t) li, T, defer != 0, 0);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                served = pub;
+                *(volatile uint32_t*) hy_done = served;
+                busy = Clock::now();
+                continue;
+            }
+            if (Clock::now() - busy < std::chrono::milliseconds(50)) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+    }
+    void hy_start() { hy_thr.t = std::thread([this] { hy_service(); }); }
+#endif
+    /// The CPU half: the entries without a slot on either card (ggml-cpu's arithmetic for the layer's formats), their
+    /// rows uploaded and merged into the entries' rows.  The second card's entries are launched first and land in the
+    /// same pinned rows, so this side is unchanged: it skips them and the upload waits on the peer's event.
+    void moe_hybrid_cpu(size_t li, int T) {
+#if defined(STRATA_Q36_CPU_POOL)
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, Kp = (int) m->top_k;
+        const int n_ent = T * Kp;
+        Hy& H = hy[li];
+        while (cudaEventQuery(ev_route) == cudaErrorNotReady) {
+        }
+        // --peer-device (S3): the second card's share of this layer, launched before the pool so the two run side by
+        // side; ev_xq is card 0's promise that xq holds this layer's image.
+        const bool peer_on = peer.comp != nullptr && li < m->layers.size();
+        if (peer_on) CK(cudaEventRecord(peer.ev_xq, st));
+        const int n_peer = peer_on ? peer_share(li, T) : 0;
+        const int n_cpu = hy_jobs(li, T, rows_deferred && li < m->layers.size(), n_peer);
         if (n_peer > 0) {   // S7: this is the host blocked on card 1 (the rows it writes into cpu_out)
             const auto w0 = Clock::now();
             CK(cudaEventSynchronize(peer.ev_done));   // the upload below reads the peer's rows
@@ -3970,6 +4136,7 @@ struct Engine {
     void rebalance(int max_swaps) {
         static const bool off = std::getenv("STRATA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
         if (!m->hybrid || off || warming) return;
+        hy_sync();   // (flags: no layer of a forward still being served while the slots move)
         const int64_t ne = m->g.n_expert;
         int left = max_swaps;
         dump_expert_profile();
@@ -4869,8 +5036,18 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     namespace C = strata::kernels::cpu;
     m.hybrid = true;
     E.main_hybrid = !mtp_only;
-    if (E.main_hybrid) E.use_graph = false;   // the host takes part in every layer
-    E.mtp_graph = false;                      // the MTP block's layer is hybrid either way
+    // the hand-off through mapped flags (k_hy_publish): no host wait inside a forward, so the graphs stay.  Off with
+    // STRATA_Q36_HOST_WAIT=1 (the model's speed setting), with a second card (--peer-device: its tier is launched by the host
+    // per layer) and with the peer row checks.
+    const char* host_wait = std::getenv("STRATA_Q36_HOST_WAIT");
+#if defined(Q36_HY_FLAGS)
+    E.hy_flags = !(host_wait != nullptr && *host_wait != '\0' && std::strcmp(host_wait, "0") != 0) && E.peer_device < 1 &&
+                 std::getenv("STRATA_Q36_PEER_VERIFY") == nullptr && std::getenv("STRATA_Q36_PEER_VS_C0") == nullptr;
+#else
+    (void) host_wait;
+#endif
+    if (E.main_hybrid && !E.hy_flags) E.use_graph = false;   // the host takes part in every layer
+    if (!E.hy_flags) E.mtp_graph = false;                    // the MTP block's layer is hybrid either way
     E.hybrid_t = std::max(1, std::min(hybrid_t, E.use_mmq ? E.tmax : E.tmax));
     if (!E.use_pf) E.hybrid_t = E.tmax;   // no streamed prompt path: every batch on slots + the pool
     // the slot count and the VRAM need (hybrid_fit.hpp); when the staging pair of the streamed prompt path does not fit the card, the plan without it (#5533)
@@ -4992,16 +5169,41 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             return false;
         }
     }
-    CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
+    // (mapped too with the flags: the GPU writes h_ids / h_h and reads cpu_out / h_miss in place)
+    const unsigned map_flag = E.hy_flags ? cudaHostAllocMapped : 0u;
+    CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault | map_flag));
     CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4,
-                     E.peer.comp != nullptr ? cudaHostAllocPortable : cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
+                     (E.peer.comp != nullptr ? cudaHostAllocPortable : cudaHostAllocDefault) | map_flag));
+    CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault | map_flag));
+    CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault | map_flag));
     CK(cudaHostAlloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
     if (std::getenv("STRATA_Q36_PEER_VERIFY") != nullptr || std::getenv("STRATA_Q36_PEER_VS_C0") != nullptr)
         CK(cudaHostAlloc((void**) &E.cpu_chk, T * Kp * N * 4, cudaHostAllocDefault));   // rows to compare bit for bit
-    if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
-    if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
+    if (E.hy_flags) {
+        CK(cudaHostGetDevicePointer((void**) &E.h_h_d, E.h_h, 0));
+        CK(cudaHostGetDevicePointer((void**) &E.cpu_out_d, E.cpu_out, 0));
+        CK(cudaHostGetDevicePointer((void**) &E.h_ids_d, E.h_ids, 0));
+        CK(cudaHostGetDevicePointer((void**) &E.h_miss_d, E.h_miss, 0));
+        uint8_t* fl = nullptr;   // the flags, one 64-byte line each: publish, done, error, the header
+        CK(cudaHostAlloc((void**) &fl, 256, cudaHostAllocMapped));
+        std::memset(fl, 0, 256);
+        E.hy_pub = (uint32_t*) fl;
+        E.hy_done = (uint32_t*) (fl + 64);
+        E.hy_err = (uint32_t*) (fl + 128);
+        E.hy_hdr = fl + 192;
+        uint8_t* fl_d = nullptr;
+        CK(cudaHostGetDevicePointer((void**) &fl_d, fl, 0));
+        E.hy_pub_d = (uint32_t*) fl_d;
+        E.hy_done_d = (uint32_t*) (fl_d + 64);
+        E.hy_err_d = (uint32_t*) (fl_d + 128);
+        E.hy_hdr_d = fl_d + 192;
+        if (!alloc_vram((void**) &E.d_hy_seq, 64, "hybrid hand-off sequence (E.d_hy_seq)")) return false;
+        CK(cudaMemset(E.d_hy_seq, 0, 64));
+        E.row_ids.resize(m.layers.size());   // (the service thread only assigns rows, never resizes)
+    } else {
+        if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
+        if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
+    }
     E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
     if (staging) {
@@ -5052,6 +5254,15 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     E.pool = std::make_unique<C::ExpertPool>(threads);
     CK(cudaDeviceSynchronize());
+#if defined(Q36_HY_FLAGS)
+    if (E.hy_flags) {
+        E.hy_start();
+        std::fprintf(stderr, "strata-q36: hybrid hand-off through mapped flags: the CPU pool answers each layer while the GPU goes on, "
+                             "the decode steps run as CUDA graphs (STRATA_Q36_HOST_WAIT=1: the host waits in every layer instead)\n");
+    } else
+#endif
+        std::fprintf(stderr, "strata-q36: hybrid hand-off: the host waits in every layer%s\n",
+                     host_wait != nullptr ? " (STRATA_Q36_HOST_WAIT)" : E.peer_device >= 1 ? " (--peer-device)" : "");
     if (mtp_only)
         std::fprintf(stderr, "strata-q36: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
                      "%lld in VRAM, the rest on the CPU pool (its drafts only)\n", (double) total_main / (1 << 30), S,

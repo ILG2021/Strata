@@ -497,6 +497,7 @@
    "backend": "cuda",
    "card": "rtx4090",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -505,6 +506,7 @@
    "backend": "cuda",
    "card": "rtx3060",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -513,6 +515,7 @@
    "backend": "cuda",
    "card": "rtx4060ti16",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -521,6 +524,7 @@
    "backend": "cuda",
    "card": "spark",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -529,6 +533,7 @@
    "backend": "cuda",
    "card": "r9700",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -537,6 +542,7 @@
    "backend": "cuda",
    "card": "rx7900",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -545,6 +551,7 @@
    "backend": "cuda",
    "card": "rx9070",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -553,6 +560,7 @@
    "backend": "cuda",
    "card": "strix",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -561,6 +569,7 @@
    "backend": "cuda",
    "card": "arc",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -569,6 +578,7 @@
    "backend": "cuda",
    "card": "nameonly3060",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1299,6 +1309,7 @@
    "backend": "cuda",
    "card": "rtx4090",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1307,6 +1318,7 @@
    "backend": "cuda",
    "card": "rtx3060",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1315,6 +1327,7 @@
    "backend": "cuda",
    "card": "rtx4060ti16",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1323,6 +1336,7 @@
    "backend": "cuda",
    "card": "spark",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1331,6 +1345,7 @@
    "backend": "cuda",
    "card": "r9700",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1339,6 +1354,7 @@
    "backend": "cuda",
    "card": "rx7900",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1347,6 +1363,7 @@
    "backend": "cuda",
    "card": "rx9070",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1355,6 +1372,7 @@
    "backend": "cuda",
    "card": "strix",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1363,6 +1381,7 @@
    "backend": "cuda",
    "card": "arc",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },
@@ -1371,6 +1390,7 @@
    "backend": "cuda",
    "card": "nameonly3060",
    "shows": [
+    "q36_flag_handoff",
     "route_tail_skip"
    ]
   },

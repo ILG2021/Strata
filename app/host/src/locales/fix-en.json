@@ -72,5 +72,7 @@
  "fx85": "Open Details to see why.",
  "fxec1": "A newer engine is available for this computer. Your models and settings stay as they are.",
  "fxec2": "Unload your running models first.",
-  "fx86": "Summarize the older messages so the chat is faster and has room again"
+  "fx86": "Summarize the older messages so the chat is faster and has room again",
+  "fx87": "Faster answers when the model does not fit on the graphics card",
+  "fx88": "When part of the model runs on the processor, the graphics card and the processor no longer stop to wait for each other, so answers are faster and stay the same. Turn off to go back if the model stops or answers go wrong."
 }

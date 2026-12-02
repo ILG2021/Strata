@@ -72,5 +72,7 @@
  "fx85": "Unter „Details“ steht der Grund.",
  "fxec1": "Für diesen Computer gibt es eine neuere Engine. Ihre Modelle und Einstellungen bleiben unverändert.",
  "fxec2": "Beenden Sie zuerst Ihre laufenden Modelle.",
-  "fx86": "Ältere Nachrichten zusammenfassen, damit die Unterhaltung wieder schneller ist und Platz hat"
+  "fx86": "Ältere Nachrichten zusammenfassen, damit die Unterhaltung wieder schneller ist und Platz hat",
+  "fx87": "Schnellere Antworten, wenn das Modell nicht auf die Grafikkarte passt",
+  "fx88": "Wenn ein Teil des Modells auf dem Prozessor läuft, reichen Grafikkarte und Prozessor die Arbeit weiter, ohne aufeinander zu warten. Das macht Antworten schneller. Die Antworten bleiben gleich. Schalten Sie die Option aus, um zur bisherigen Arbeitsweise zurückzukehren, wenn das Modell stehen bleibt oder Antworten falsch werden."
 }
