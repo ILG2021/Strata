@@ -10,8 +10,8 @@ export interface InstalledPictures { visionEnabled?: boolean; visionPrepared?: b
  *  otherwise on (the device they chose, or Automatic). An older off without the marker and without the files may be the one 0.2.9 saved while
  *  the engine had no reader: it still opens on, as before. */
 export function openingVision(installed: InstalledPictures | undefined): string {
-  if (!installed) return 'yes';
-  if (installed.visionEnabled === false && (installed.visionPrepared !== false || installed.visionChosen === true)) return 'no';
+  /* Read pictures is off by default (owner decision, 1 December 2026): only a version the person turned it on for opens ticked. */
+  if (!installed || installed.visionEnabled !== true) return 'no';
   return installed.visionDevice ?? (installed.images && installed.images !== 'off' ? installed.images : 'yes');
 }
 

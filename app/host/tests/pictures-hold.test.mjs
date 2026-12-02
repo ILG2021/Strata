@@ -13,12 +13,12 @@ import { nativeFixture, finishJob } from './helpers/native-fixture.mjs';
 
 test('the page: an off with the marker holds without the picture files; without the marker nothing changed', () => {
   assert.equal(openingVision({ visionEnabled: false, visionPrepared: false, visionChosen: true, images: 'off' }), 'no', 'the Strix case');
-  assert.equal(openingVision({ visionEnabled: false, visionPrepared: false, images: 'off' }), 'yes', 'an old off (no marker, no files): on, as before');
-  assert.equal(openingVision({ visionEnabled: false, visionPrepared: false, visionChosen: false, images: 'off' }), 'yes');
+  assert.equal(openingVision({ visionEnabled: false, visionPrepared: false, images: 'off' }), 'no', 'an off is off');
+  assert.equal(openingVision({ visionEnabled: false, visionPrepared: false, visionChosen: false, images: 'off' }), 'no');
   assert.equal(openingVision({ visionEnabled: false, visionPrepared: true }), 'no', 'off with the files: off, as before');
   assert.equal(openingVision({ visionEnabled: true, visionPrepared: false, visionChosen: true, images: 'off' }), 'yes', 'on stays on');
   assert.equal(openingVision({ visionEnabled: true, visionPrepared: true, visionChosen: true, visionDevice: 'cpu' }), 'cpu');
-  assert.equal(openingVision(undefined), 'yes');
+  assert.equal(openingVision(undefined), 'no');
 });
 
 test('the host: a load with Read pictures off on a model without picture files saves the off with the marker, and reports it after a restart', async () => {
@@ -59,6 +59,6 @@ test('the host: a load while the engine has no reader still saves nothing, the m
     await f.control.refresh(true);
     const row = f.control.state().installed.models.find(m => m.model === 'iq2_xs');
     assert.equal(row.visionChosen, false);
-    assert.equal(openingVision(row), 'yes');
+    assert.equal(openingVision(row), 'no');
   } finally { await f.cleanup(); }
 });

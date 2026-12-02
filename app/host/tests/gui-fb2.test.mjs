@@ -49,9 +49,9 @@ test('3: the progress card names the step and nothing else', () => {
 
 test('4: what the box shows is the person\'s choice; the host\'s reports only open it', () => {
   const ready = { visionPrepared: true, visionEnabled: true, visionDevice: 'gpu', images: 'yes' };
-  assert.equal(openingVision(undefined), 'yes');
-  assert.equal(openingVision({ images: 'off', visionPrepared: false }), 'yes', 'a version with no picture files opens on');
-  assert.equal(openingVision({ visionEnabled: false, visionPrepared: false }), 'yes', 'an old "off" saved while the files were missing opens on');
+  assert.equal(openingVision(undefined), 'no', 'Read pictures is off by default');
+  assert.equal(openingVision({ images: 'off', visionPrepared: false }), 'no', 'a version with no choice opens off');
+  assert.equal(openingVision({ visionEnabled: false, visionPrepared: false }), 'no', 'an off opens off');
   assert.equal(openingVision({ visionEnabled: false, visionPrepared: true }), 'no', 'off by hand, with the files there');
   assert.equal(openingVision(ready), 'gpu');
   // the report changes while Load runs (the run file gets its picture section, the choice is saved, the instance appears): the choice stays

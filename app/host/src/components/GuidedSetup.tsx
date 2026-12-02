@@ -41,7 +41,7 @@ export function GuidedSetup() {
        it leaves little room on is under the chooser; nothing is lowered. */
     const topCardGb = Math.max(0, ...(native?.hardware?.gpus ?? []).filter(g => g.usable !== false).map(g => g.vram_gb));
     const [pickedContext, setContext] = useState<number | undefined>(saved?.context), [contextTouched, setContextTouched] = useState(false);
-    const [vision, setVision] = useState(saved?.vision ?? true), [directory, setDirectory] = useState(saved?.directory ?? '');
+    const [vision, setVision] = useState(saved?.vision ?? false), [directory, setDirectory] = useState(saved?.directory ?? '');
     const [profile, setProfile] = useState<'work' | 'performance'>(saved?.profile ?? 'work');
     const [installJobId, setInstallJobId] = useState(saved?.installJobId ?? ''), [tuneJobId, setTuneJobId] = useState(saved?.tuneJobId ?? '');
     const [hereByVersion, setHereByVersion] = useState<Record<string, FilesHere>>({});
@@ -131,7 +131,7 @@ export function GuidedSetup() {
             setError(e instanceof Error ? e.message : String(e));
         }
     }
-    function chooseNative(family: string, size: string) { setFamily(family); setSize(size); setVision(true); setPlan(null); setError(''); }
+    function chooseNative(family: string, size: string) { setFamily(family); setSize(size); setVision(false); setPlan(null); setError(''); }
     useEffect(() => { titleRef.current?.focus({ preventScroll: true }); titleRef.current?.closest('.setupmodal__surface')?.scrollTo({ top: 0 }); }, [step]);
     useEffect(() => {
         if (step < 2 || leaving.current)
