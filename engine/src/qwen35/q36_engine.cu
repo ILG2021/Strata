@@ -1256,9 +1256,38 @@ __device__ __forceinline__ unsigned long long q36_now_ns() {
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
 }
-/// ids [n_ent] and h [n_h] into the mapped copies, then (the last block) the header and *pub = ++seq.  d_seq = {seq, blocks done}.
+/// ids [n_ent] and h [n_h] into the mapped copies, then (the last block) the header and *pub = ++seq.
+/// d_seq = {seq, blocks done, layers skipped, entries skipped, this layer skipped}.  `can_skip` (a decode / verify batch): when every
+/// one of the n_route picks has a VRAM slot (slot_of), nothing is published and d_seq[4] = 1 tells the wait and the merge to pass.
+/// m_rows (mapped, may be null): the n_route picks, for after_rows()' routing counts (a skipped layer is counted too).
 __global__ void k_hy_publish(const int32_t* __restrict__ ids, const float* __restrict__ h, int n_ent, int64_t n_h, int32_t* m_ids,
-                             float* m_h, uint32_t* d_seq, HyHdr* hdr, uint32_t* pub, int li, int T, int defer) {
+                             float* m_h, uint32_t* d_seq, HyHdr* hdr, uint32_t* pub, int li, int T, int defer,
+                             const int32_t* __restrict__ slot_of, int can_skip, int32_t* m_rows, int n_route) {
+    __shared__ int any_miss;
+    if (threadIdx.x == 0) any_miss = can_skip ? 0 : 1;
+    __syncthreads();
+    if (can_skip) {   // (every block reads the same picks, so every block decides the same)
+        for (int e = threadIdx.x; e < n_route; e += blockDim.x)
+            if (slot_of[ids[e]] < 0) any_miss = 1;
+        __syncthreads();
+    }
+    if (blockIdx.x == 0 && m_rows != nullptr) {
+        volatile int32_t* const vr = m_rows;
+        for (int e = threadIdx.x; e < n_route; e += blockDim.x) vr[e] = ids[e];
+    }
+    if (!any_miss) {
+        if (blockIdx.x == 0) {
+            __threadfence_system();
+            if (threadIdx.x == 0) {
+                volatile uint32_t* const vs = d_seq;
+                vs[2] = vs[2] + 1u;
+                vs[3] = vs[3] + (uint32_t) n_route;
+                vs[4] = 1u;
+            }
+        }
+        return;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) ((volatile uint32_t*) d_seq)[4] = 0u;
     volatile int32_t* const vi = m_ids;
     volatile float* const vh = m_h;
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
@@ -1287,6 +1316,7 @@ __global__ void k_hy_publish(const int32_t* __restrict__ ids, const float* __res
 /// Spin until the service thread has answered the last publish (*done reaches d_seq[0]).  Bounded: after timeout_ns
 /// *err = 1 (mapped) and the forward goes on, so the stream never hangs; the host stops at its next hy_sync().
 __global__ void k_hy_wait(const uint32_t* done, const uint32_t* d_seq, uint32_t* err, unsigned long long timeout_ns) {
+    if (((const volatile uint32_t*) d_seq)[4] != 0u) return;   // the layer had every expert in VRAM: nothing was published
     const uint32_t want = *(const volatile uint32_t*) d_seq;
     const volatile uint32_t* const vd = done;
     const unsigned long long t0 = q36_now_ns();
@@ -1303,7 +1333,8 @@ __global__ void k_hy_wait(const uint32_t* done, const uint32_t* d_seq, uint32_t*
     __threadfence_system();
 }
 /// k_merge_cpu from the mapped rows (volatile: host memory the service thread wrote after the GPU last read it).
-__global__ void k_merge_cpu_mapped(float* parts, const float* cpu, const int32_t* miss, int n) {
+__global__ void k_merge_cpu_mapped(float* parts, const float* cpu, const int32_t* miss, int n, const uint32_t* d_seq) {
+    if (((const volatile uint32_t*) d_seq)[4] != 0u) return;   // skipped: h_miss is another layer's
     const int e = blockIdx.x;
     if (!((const volatile int32_t*) miss)[e]) return;
     const volatile float* const src = cpu + (size_t) e * n;
@@ -2351,7 +2382,14 @@ struct Engine {
     uint32_t *hy_pub = nullptr, *hy_done = nullptr, *hy_err = nullptr;          // mapped, host addresses
     uint32_t *hy_pub_d = nullptr, *hy_done_d = nullptr, *hy_err_d = nullptr;    // ... their device addresses
     void *hy_hdr = nullptr, *hy_hdr_d = nullptr;                                // HyHdr (mapped)
-    uint32_t* d_hy_seq = nullptr;                                               // device: {sequence, blocks done}
+    uint32_t* d_hy_seq = nullptr;                                               // device: {sequence, blocks done, skips, ...}
+    int32_t *hy_rows = nullptr, *hy_rows_d = nullptr;   // mapped: per state index, the last deferred batch's picks (count_rows)
+    size_t hy_rows_cap = 0;                             // ints per state index
+    bool hy_skip = true;                                // STRATA_Q36_NO_SKIP=1: every hybrid layer goes through the service thread
+    // the per-request line (hy_request_line): the counters as the last line left them
+    long long hy_line_gpu = 0, hy_line_cpu = 0, hy_line_swaps = 0;
+    double hy_line_ms = 0;
+    uint32_t hy_line_skip = 0, hy_line_skip_ent = 0;
     struct HyThread {
         std::thread t;
         std::atomic<bool> stop{false};
@@ -2395,6 +2433,14 @@ struct Engine {
     std::vector<std::vector<int32_t>> row_ids;   // [main layer][row * top_k + k] of the last such call
     void count_rows(int n) {
         const int Kp = (int) m->top_k;
+        if (hy_flags && hy_rows != nullptr) {   // (after hy_sync: every layer of the forward wrote its picks)
+            for (size_t li = 0; li < m->layers.size() && li < hy.size(); ++li) {
+                if (!lhy(li)) continue;
+                const int32_t* r = hy_rows + li * hy_rows_cap;
+                for (int e = 0; e < n * Kp; ++e) hy[li].score[(size_t) r[e]] += 1.0;
+            }
+            return;
+        }
         for (size_t li = 0; li < row_ids.size() && li < hy.size(); ++li)
             if (!row_ids[li].empty())
                 for (int e = 0; e < n * Kp; ++e) hy[li].score[(size_t) row_ids[li][(size_t) e]] += 1.0;
@@ -2410,13 +2456,44 @@ struct Engine {
             std::exit(1);
         }
     }
+    /// Slot replacements per rebalance boundary (every kRebalanceEvery positions), over all layers.  It was 8, which moved the slots
+    /// so slowly that the hit rate stayed at the share of experts in VRAM (175 of 256 slots: 68.4 % of the entries); 64 blobs of a
+    /// UD-IQ3_S layer are ~82 MB of copies per 32 tokens.  STRATA_Q36_SWAPS sets it.
+    static int swaps_per_rebalance() {
+        static const int v = [] {
+            const char* e = std::getenv("STRATA_Q36_SWAPS");
+            return e ? std::max(0, std::atoi(e)) : 64;
+        }();
+        return v;
+    }
+    /// One line per request in the hybrid mode: where the expert entries ran, the CPU pool's time, the layers that skipped the
+    /// hand-off (every expert in VRAM) and the slot replacements, since the last line.
+    void hy_request_line() {
+        if (m == nullptr || !m->hybrid) return;
+        uint32_t sk[4] = {0, 0, 0, 0};
+        if (hy_flags && d_hy_seq != nullptr) {
+            hy_sync();
+            CK(cudaMemcpy(sk, d_hy_seq, sizeof sk, cudaMemcpyDeviceToHost));
+        }
+        const long long skl = (long long) (uint32_t) (sk[2] - hy_line_skip), ske = (long long) (uint32_t) (sk[3] - hy_line_skip_ent);
+        const long long gpu = hy_gpu - hy_line_gpu + ske, cpu = hy_cpu - hy_line_cpu, n = gpu + cpu;
+        std::fprintf(stderr, "strata-q36: hybrid, this request: %lld of %lld expert entries on the GPU (%.1f%%), %lld on the CPU pool "
+                     "in %.0f ms, %lld layer passes with every expert in VRAM skipped the hand-off, %lld slot replacements\n", gpu, n,
+                     n ? 100.0 * (double) gpu / (double) n : 0.0, cpu, hy_cpu_ms - hy_line_ms, skl, hy_swaps - hy_line_swaps);
+        hy_line_gpu = hy_gpu;
+        hy_line_cpu = hy_cpu;
+        hy_line_ms = hy_cpu_ms;
+        hy_line_swaps = hy_swaps;
+        hy_line_skip = sk[2];
+        hy_line_skip_ent = sk[3];
+    }
     void after_rows(int n) {   // a decode step / verify window kept n rows: count them, rebalance at the boundary
         if (!m->hybrid) return;
         hy_sync();   // (flags: the service thread has written row_ids / the scores once the forward is through)
         count_rows(n);
         if (pos % kRebalanceEvery == 0) {
             CK(cudaStreamSynchronize(st));
-            rebalance(8);
+            rebalance(swaps_per_rebalance());
             peer_rebalance(8);   // S6: the tier follows the same counts, on its own stream
         }
     }
@@ -3815,11 +3892,13 @@ struct Engine {
                 const int64_t n_h = (int64_t) T * N;
                 const int blocks = (int) std::max<int64_t>(1, std::min<int64_t>(64, (n_h + 255) / 256));
                 k_hy_publish<<<blocks, 256, 0, st>>>(ids, h, (int) n_ent, n_h, h_ids_d, h_h_d, d_hy_seq, (HyHdr*) hy_hdr_d, hy_pub_d,
-                                                     (int) li, T, defer);
+                                                     (int) li, T, defer, hy[li].slot_of_d, defer && hy_skip ? 1 : 0,
+                                                     defer ? hy_rows_d + li * hy_rows_cap : nullptr, (int) n_ent);
             } else {   // a prompt-sized batch: the rows by DMA (a kernel's single stores over PCIe halved the prompt speed), then the flag
                 CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
                 CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
-                k_hy_publish<<<1, 32, 0, st>>>(ids, h, 0, 0, h_ids_d, h_h_d, d_hy_seq, (HyHdr*) hy_hdr_d, hy_pub_d, (int) li, T, defer);
+                k_hy_publish<<<1, 32, 0, st>>>(ids, h, 0, 0, h_ids_d, h_h_d, d_hy_seq, (HyHdr*) hy_hdr_d, hy_pub_d, (int) li, T, defer,
+                                               hy[li].slot_of_d, 0, defer ? hy_rows_d + li * hy_rows_cap : nullptr, (int) n_ent);
             }
         } else
 #endif
@@ -4007,7 +4086,7 @@ struct Engine {
         const int n_ent = T * (int) m->top_k, N = (int) m->g.n_embd;
         k_hy_wait<<<1, 1, 0, st>>>(hy_done_d, d_hy_seq, hy_err_d, 20000000000ull);   // 20 s: only a hang ever gets there
         if (T <= kHyMappedRows) {   // a few rows: read in place over PCIe
-            k_merge_cpu_mapped<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, N);
+            k_merge_cpu_mapped<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, N, d_hy_seq);
         } else {   // a prompt-sized batch: by DMA (the copies run after the wait, so they read what the service thread wrote)
             CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
@@ -4155,6 +4234,12 @@ struct Engine {
         hy_sync();   // (flags: no layer of a forward still being served while the slots move)
         const int64_t ne = m->g.n_expert;
         int left = max_swaps;
+        int n_hl = 0;   // the swaps are spread over the hybrid layers (the first layers used to take all of a small budget)
+        for (size_t li = 0; li < hy.size(); ++li) {
+            const int S = layer_at((int) li).n_slots;
+            if (S > 0 && S < ne) ++n_hl;
+        }
+        const int per_layer = std::max(2, max_swaps / std::max(1, n_hl));
         dump_expert_profile();
         for (size_t li = 0; li < hy.size() && left > 0; ++li) {
             Hy& H = hy[li];
@@ -4172,7 +4257,8 @@ struct Engine {
             });
             size_t vi = 0;
             bool changed = false;
-            for (int i = 0; i < S && left > 0; ++i) {
+            int done_l = 0;
+            for (int i = 0; i < S && left > 0 && done_l < per_layer; ++i) {
                 const int x = order[(size_t) i];
                 if (H.slot_of[(size_t) x] >= 0) continue;
                 // S6: an expert the tier already holds is on a GPU anyway, and a second copy would keep a tier slot the
@@ -4190,6 +4276,7 @@ struct Engine {
                     CK(cudaMemcpyAsync(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) x * L.stride, L.L.bytes,
                                        cudaMemcpyHostToDevice, st));
                     --left;
+                    ++done_l;
                     ++hy_swaps;
                     changed = true;
                     break;
@@ -4518,7 +4605,7 @@ struct Engine {
         rows_G_last = G;
         if (m->hybrid) {
             count_rows(T);
-            if (++win_count % kRebalanceEvery == 0) rebalance(8);
+            if (++win_count % kRebalanceEvery == 0) rebalance(swaps_per_rebalance());
         }
     }
     /// One window for the next token of each of the rows' sessions (no proposals): the greedy picks in rows_pick.
@@ -4753,6 +4840,10 @@ struct Engine {
         for (Hy& H : hy) std::fill(H.score.begin(), H.score.end(), 0.0);
         hy_cpu = hy_gpu = hy_swaps = 0;
         hy_cpu_ms = 0;
+        hy_line_gpu = hy_line_cpu = hy_line_swaps = 0;
+        hy_line_ms = 0;
+        hy_line_skip = hy_line_skip_ent = 0;
+        if (hy_flags && d_hy_seq != nullptr) CK(cudaMemset(d_hy_seq + 2, 0, 2 * sizeof(uint32_t)));   // (the stream is idle here)
         tier_hits = tier_misses = 0;   // S7: the warmup's own rows are not the request's
         tier_blob = tier_in = tier_out = 0;
         tier_wait_ms = tier_launch_ms = 0;
@@ -5216,6 +5307,11 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         if (!alloc_vram((void**) &E.d_hy_seq, 64, "hybrid hand-off sequence (E.d_hy_seq)")) return false;
         CK(cudaMemset(E.d_hy_seq, 0, 64));
         E.row_ids.resize(m.layers.size());   // (the service thread only assigns rows, never resizes)
+        E.hy_rows_cap = T * Kp;
+        CK(cudaHostAlloc((void**) &E.hy_rows, all.size() * E.hy_rows_cap * 4, cudaHostAllocMapped));
+        std::memset(E.hy_rows, 0, all.size() * E.hy_rows_cap * 4);
+        CK(cudaHostGetDevicePointer((void**) &E.hy_rows_d, E.hy_rows, 0));
+        E.hy_skip = std::getenv("STRATA_Q36_NO_SKIP") == nullptr;
     }
     if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
     if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
@@ -6240,6 +6336,7 @@ struct Serve {
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish,
                      E.ckpt_count(ss));
+        E.hy_request_line();
         if (E.peer.comp != nullptr) {   // S7: the same request's tier counters (the DONE line above is the launcher's)
             char where[32];
             std::snprintf(where, sizeof where, " session %d", s);
