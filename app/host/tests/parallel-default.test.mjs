@@ -211,3 +211,20 @@ test('DFlash2 named with a number of requests the person chose: that many, no no
   assert.equal(chooseParallel({ config: cfg(32768), values: { drafting: 'dflash2', parallel: 1 }, hardware: big }).slots, 1);
   assert.match(chooseParallel({ config: cfg(32768), values: { drafting: 'dflash2' }, hardware: big }).note, /DFlash2 answers one request at a time/);
 });
+
+test('fork: Qwen3.6-35B-A3B in the hybrid mode (the file and the engine do not fit the card) runs one request at a time, whatever the context', () => {
+  const q36 = (context, extra = {}) => ({ arch: 'qwen35moe', model_name: 'qwen36-ud-iq3_s', args: ['--native', 'm.gguf', '--max-context', String(context), '--mtp', '2'], gpu: 0, ...extra });
+  const slots = (gb, context, modelGb, extra = {}) => chooseParallel({ config: q36(context, extra), hardware: hw(gb), modelGb }).slots;
+  // UD-IQ3_S (-fast, ~16 GB): hybrid on 8 / 12 / 16 GB at any context (8K used to give a 16 GB card 4 slots)
+  for (const gb of [8, 12, 16]) for (const ctx of [8192, 32768]) assert.equal(slots(gb, ctx, 16.0), 1, `${gb} GB, ${ctx}`);
+  // resident on 24 / 32 GB: the usual sizing
+  assert.ok(slots(32, 8192, 16.0) > 1, 'a 32 GB card holds it: several slots as before');
+  // UD-Q4_K_XL (22.9 GB) does not fit 24 GB: hybrid
+  assert.equal(slots(24, 8192, 22.9), 1);
+  // the file size not known: the smallest Qwen3.6 file is assumed
+  assert.equal(slots(16, 8192, null), 1);
+  // a number the person chose stays
+  assert.equal(chooseParallel({ config: q36(8192, { parallel: 3 }), hardware: hw(16), modelGb: 16.0 }).slots, 3);
+  // a Flash-Next model on the same card keeps the usual sizing
+  assert.equal(chooseParallel({ config: cfg(8192), hardware: hw(16), modelGb: 16.0 }).slots, chooseParallel({ config: cfg(8192), hardware: hw(16) }).slots);
+});

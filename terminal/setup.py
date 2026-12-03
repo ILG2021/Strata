@@ -10046,8 +10046,9 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
 
     step(7, "writing the start script")
     args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto", "--mtp", str(fam["mtp"])]
-    if small:                                          # an agent's next turn resumes from a checkpoint instead of reading its whole prompt
-        args += ["--prompt-cache", "6"]
+    # an agent's next turn resumes from a checkpoint instead of reading its whole prompt (fork: on every card, not only the small ones;
+    # `small` still picks the 8 GB settings below)
+    args += ["--prompt-cache", "6"]
     if kv:
         args += ["--kv", "q8" if kv == "fp8" else kv]          # q8: the word the fork's 1.0.x engines know the 8-bit cache by, too
         ok(f"KV cache: --kv {kv}")

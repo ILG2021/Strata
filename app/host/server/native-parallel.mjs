@@ -55,6 +55,21 @@ export const DFLASH2_VRAM_GB = 0.89;
 export const DFLASH2_SELQ4_VRAM_GB = 0.72;
 export const NEXT_CARD_OTHER_GB = 2.0;
 /**
+ * fork (owner, 2026-12-03): Qwen3.6-35B-A3B that does not fit its card runs the hybrid mode (part of the experts on the CPU). There a slot's
+ * session comes out of the experts kept in VRAM (every answer slower) and the engine's prompt cache (--prompt-cache) is for one session only,
+ * so several slots would also read every system prompt again. One request at a time then, whatever the context. Resident needs about the
+ * file's size plus Q36_RESIDENT_EXTRA_GB (measured: UD-IQ3_S -fast, 2.10 GiB on the GPU + 12.78 GiB of experts, 11.31 GiB free after the
+ * engine on a 16 GB card at 8K: short by ~2 GiB; all resident on a 32 GB card). Q36_DEFAULT_FILE_GB when the file cannot be read.
+ */
+export const Q36_RESIDENT_EXTRA_GB = 3.5;
+export const Q36_DEFAULT_FILE_GB = 15.5;
+/** Does a Qwen3.6 model of `modelGb` (null: not known) run the hybrid mode on the first card of `cards` (GB)? */
+export function q36Hybrid(cards, modelGb = null) {
+  if (!cards?.length) return false;
+  const need = (Number(modelGb) > 0 ? Number(modelGb) : Q36_DEFAULT_FILE_GB) + Q36_RESIDENT_EXTRA_GB;
+  return Number(cards[0]) < need;
+}
+/**
  * `--batch-mtp` lets each slot verify draft tokens. Where it pays and where it does not (all measured):
  *   - RTX PRO 5000 72 GB, 32K (FP4-Local): 1 stream 140 tok/s either way; 2 streams 129 -> 160 (+24%) with it; 4 streams 177 either way;
  *     the text is exactly the batch text.
@@ -85,7 +100,7 @@ export function engineFacts(config = {}) {
   const args = Array.isArray(config.args) ? config.args.map(String) : [];
   const context = Number(argValue(args, '--max-context') ?? argValue(args, '--context') ?? config.max_context ?? config.context) || null;
   const kv = /q4/i.test(argValue(args, '--kv') ?? argValue(args, '--kv-type') ?? '') ? 'q4_0' : 'int8';
-  const family = /qwen3\.6|qwen36|35b-a3b/i.test(`${config.model_name ?? ''} ${args.join(' ')}`) ? 'q36' : 'flash';
+  const family = config.arch === 'qwen35moe' || /qwen3\.6|qwen36|35b-a3b/i.test(`${config.model_name ?? ''} ${args.join(' ')}`) ? 'q36' : 'flash';
   const gpus = Array.isArray(config.gpu) ? config.gpu : config.gpu === undefined || config.gpu === null ? [0] : [config.gpu];
   return {
     args, context, kv, family, gpus,
@@ -102,9 +117,10 @@ export function engineFacts(config = {}) {
  * @param {object} [input.hardware]        the host's hardware read (`gpus[{index, vram_gb}]`)
  * @param {number} [input.requested]       the default to aim for
  * @param {string} [input.drafter]         the drafter this load runs (resolveDrafter): with dflash2 the app fills in one request at a time unless the person chose a number
+ * @param {number} [input.modelGb]         Qwen3.6: the size of the model file (GB), to tell the hybrid mode (one request at a time) from a resident load
  * @returns {{slots:number, batchMtp:boolean, explicit:boolean, requested:number, note:string|null, slotGb:number}}
  */
-export function chooseParallel({ config = {}, values = {}, hardware = null, requested = DEFAULT_SLOTS, drafter = null }) {
+export function chooseParallel({ config = {}, values = {}, hardware = null, requested = DEFAULT_SLOTS, drafter = null, modelGb = null }) {
   const facts = engineFacts(config);
   const slot = slotGb({ context: facts.context, kv: facts.kv, family: facts.family });
   const chosen = values.parallel !== undefined && values.parallel !== null ? Number(values.parallel)
@@ -124,6 +140,8 @@ export function chooseParallel({ config = {}, values = {}, hardware = null, requ
   const cards = (hardware?.gpus ?? []).filter(g => facts.gpus.includes(g.index)).map(g => Number(g.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
   // Without a hardware read nothing can be sized: one at a time is the safe default (a number can still be chosen).
   if (!cards.length) return { slots: PARALLEL_POLICY === 'fixed' ? requested : 1, batchMtp: false, explicit: false, requested, note: null, slotGb: slot };
+  // fork: Qwen3.6 in the hybrid mode: one request at a time (a number the person chose is kept above)
+  if (facts.family === 'q36' && q36Hybrid(cards, modelGb)) return { slots: 1, batchMtp: false, explicit: false, requested, note: null, slotGb: slot };
   const total = cards.reduce((a, b) => a + b, 0);
   const oneCard = facts.gpus.length === 1 && cards.length === 1;
   const soloCache = Math.max(0, total - (FIRST_CARD_OTHER_GB - MTP_VRAM_GB + (facts.mtp ? MTP_VRAM_GB : 0)) - NEXT_CARD_OTHER_GB * (cards.length - 1));
