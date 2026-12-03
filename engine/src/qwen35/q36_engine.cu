@@ -2343,6 +2343,9 @@ struct Engine {
     // ---- the hybrid hand-off through mapped flags (k_hy_publish; place_experts decides, STRATA_Q36_HOST_WAIT=1 turns it off).
     // h_ids / h_h / cpu_out / h_miss are mapped then, *_d their device addresses.
     bool hy_flags = false;
+    // a batch of up to this many rows (decode, verify, MTP) moves its rows with kernel loads / stores on mapped memory (lowest
+    // latency); a bigger one (a prompt chunk on the hybrid rows) by DMA copies around the flags
+    static constexpr int kHyMappedRows = 8;
     int32_t *h_ids_d = nullptr, *h_miss_d = nullptr;
     float *h_h_d = nullptr, *cpu_out_d = nullptr;
     uint32_t *hy_pub = nullptr, *hy_done = nullptr, *hy_err = nullptr;          // mapped, host addresses
@@ -3807,10 +3810,17 @@ struct Engine {
         const int64_t n_ent = (int64_t) T * Kp;
 #if defined(Q36_HY_FLAGS)
         if (hy_flags) {   // the routing and the rows to the service thread (it starts while the GPU runs the slots' experts)
-            const int64_t n_h = (int64_t) T * N;
-            const int blocks = (int) std::max<int64_t>(1, std::min<int64_t>(64, (n_h + 255) / 256));
-            k_hy_publish<<<blocks, 256, 0, st>>>(ids, h, (int) n_ent, n_h, h_ids_d, h_h_d, d_hy_seq, (HyHdr*) hy_hdr_d, hy_pub_d,
-                                                 (int) li, T, rows_deferred && li < m->layers.size() ? 1 : 0);
+            const int defer = rows_deferred && li < m->layers.size() ? 1 : 0;
+            if (T <= kHyMappedRows) {   // a decode / verify batch: the kernel writes the few rows itself (no copy to wait for)
+                const int64_t n_h = (int64_t) T * N;
+                const int blocks = (int) std::max<int64_t>(1, std::min<int64_t>(64, (n_h + 255) / 256));
+                k_hy_publish<<<blocks, 256, 0, st>>>(ids, h, (int) n_ent, n_h, h_ids_d, h_h_d, d_hy_seq, (HyHdr*) hy_hdr_d, hy_pub_d,
+                                                     (int) li, T, defer);
+            } else {   // a prompt-sized batch: the rows by DMA (a kernel's single stores over PCIe halved the prompt speed), then the flag
+                CK(cudaMemcpyAsync(h_ids, ids, (size_t) n_ent * 4, cudaMemcpyDeviceToHost, st));
+                CK(cudaMemcpyAsync(h_h, h, (size_t) T * N * 4, cudaMemcpyDeviceToHost, st));
+                k_hy_publish<<<1, 32, 0, st>>>(ids, h, 0, 0, h_ids_d, h_h_d, d_hy_seq, (HyHdr*) hy_hdr_d, hy_pub_d, (int) li, T, defer);
+            }
         } else
 #endif
         {
@@ -3994,9 +4004,15 @@ struct Engine {
 #if defined(Q36_HY_FLAGS)
     /// The GPU's side of a hybrid layer's end with the flags: wait for the service thread, merge its rows from host memory.
     void moe_hybrid_wait(int T) {
-        const int n_ent = T * (int) m->top_k;
+        const int n_ent = T * (int) m->top_k, N = (int) m->g.n_embd;
         k_hy_wait<<<1, 1, 0, st>>>(hy_done_d, d_hy_seq, hy_err_d, 20000000000ull);   // 20 s: only a hang ever gets there
-        k_merge_cpu_mapped<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, (int) m->g.n_embd);
+        if (T <= kHyMappedRows) {   // a few rows: read in place over PCIe
+            k_merge_cpu_mapped<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, N);
+        } else {   // a prompt-sized batch: by DMA (the copies run after the wait, so they read what the service thread wrote)
+            CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
+            k_merge_cpu<<<n_ent, kThreads, 0, st>>>(eparts, ecpu, d_miss, N);
+        }
     }
     /// The hybrid service thread: every layer the GPU publishes is computed on the CPU pool, then its done flag goes up.
     /// It spins while layers keep coming and naps between requests (a decode step publishes every few hundred us).
@@ -5200,10 +5216,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         if (!alloc_vram((void**) &E.d_hy_seq, 64, "hybrid hand-off sequence (E.d_hy_seq)")) return false;
         CK(cudaMemset(E.d_hy_seq, 0, 64));
         E.row_ids.resize(m.layers.size());   // (the service thread only assigns rows, never resizes)
-    } else {
-        if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
-        if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
     }
+    if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
+    if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
     E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
     if (staging) {
