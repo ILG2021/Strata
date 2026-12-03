@@ -444,13 +444,13 @@ return {summary:result.summary??'Deleted',removed:result.plan?.gb??null};}
    else if(launch.prompt_cache_spread===false)launch.args=withoutPromptCacheSpread(launch.args);
   }
   /* fork: Qwen3.6's prompt cache (conversation and system prompt checkpoints) on every card, not only the 8 GB ones setup writes it for; a --prompt-cache the file names (0 turns it off) stays. */
-  if(launch.arch==='qwen35moe'&&Array.isArray(launch.args)&&!launch.args.includes('--prompt-cache'))launch.args=[...launch.args,'--prompt-cache','6'];
+  if(launch.arch==='qwen35moe'&&Array.isArray(launch.args)&&!(Number(launch.parallel)>1)&&!launch.args.some(a=>String(a)==='--prompt-cache'||String(a).startsWith('--prompt-cache=')||String(a)==='--batch'||String(a)==='--slots'))launch.args=[...launch.args,'--prompt-cache','6'];   /* (one session only: the engine ignores it beside --batch) */
   return {cfg:launch,resources,visionPreferences,parallelChoice,parallelNote};
  }
  /* One drafter per run. Control (strata_control/drafting.py) says which one this load runs and whether its file is on this computer: the plan of the saved model file with the choice the Load carries. */
- /* The engines this Load is about to unload (the load below unloads every instance unless it adds one beside them): their graphics memory is given back before the new engine starts, so Control must not count it as busy memory when it asks whether the all-cards split engine fits (`--engines-unloading`; the Terminal does the same, Runner.card_probe). A model added beside the others (`multiple`) keeps their memory busy. */
  /* fork: the size (GB) of the GGUF a run config's --native names, null when it cannot be read (chooseParallel's Qwen3.6 hybrid rule). */
  function nativeModelGb(cfg){try{const list=(cfg?.args??[]).map(String),at=list.indexOf('--native'),file=at>=0?list[at+1]:list.find(a=>a.endsWith('.gguf'));return file?statSync(resolve(repo(),file)).size/1e9:null;}catch{return null;}}
+ /* The engines this Load is about to unload (the load below unloads every instance unless it adds one beside them): their graphics memory is given back before the new engine starts, so Control must not count it as busy memory when it asks whether the all-cards split engine fits (`--engines-unloading`; the Terminal does the same, Runner.card_probe). A model added beside the others (`multiple`) keeps their memory busy. */
  function unloadsRunning(args){return instances.size>0&&args?.multiple!==true;}
  async function draftPlan(args,configFile,{noSplit=false}={}){
   if(!packaged||typeof control.draftingPlan!=='function')return null;

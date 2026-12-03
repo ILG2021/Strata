@@ -2385,6 +2385,7 @@ struct Engine {
     uint32_t* d_hy_seq = nullptr;                                               // device: {sequence, blocks done, skips, ...}
     int32_t *hy_rows = nullptr, *hy_rows_d = nullptr;   // mapped: per state index, the last deferred batch's picks (count_rows)
     size_t hy_rows_cap = 0;                             // ints per state index
+    long long rb_turn = 0;                              // rebalance(): the boundary's turn at the first layer
     bool hy_skip = true;                                // STRATA_Q36_NO_SKIP=1: every hybrid layer goes through the service thread
     // the per-request line (hy_request_line): the counters as the last line left them
     long long hy_line_gpu = 0, hy_line_cpu = 0, hy_line_swaps = 0;
@@ -4239,9 +4240,13 @@ struct Engine {
             const int S = layer_at((int) li).n_slots;
             if (S > 0 && S < ne) ++n_hl;
         }
-        const int per_layer = std::max(2, max_swaps / std::max(1, n_hl));
+        // at most an even share per layer, and the boundaries take turns at the first layer (from 0 every time, a budget smaller
+        // than 2 x the layers ran out before the last layers at every boundary)
+        const int per_layer = std::max(1, (max_swaps + std::max(1, n_hl) - 1) / std::max(1, n_hl));
+        const size_t n_st = hy.size(), first = n_st ? (size_t) (rb_turn++ % (long long) n_st) : 0;
         dump_expert_profile();
-        for (size_t li = 0; li < hy.size() && left > 0; ++li) {
+        for (size_t k = 0; k < n_st && left > 0; ++k) {
+            const size_t li = (first + k) % n_st;
             Hy& H = hy[li];
             const Layer& L = layer_at((int) li);
             const int S = L.n_slots;

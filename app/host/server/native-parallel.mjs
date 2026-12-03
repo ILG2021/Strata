@@ -138,10 +138,12 @@ export function chooseParallel({ config = {}, values = {}, hardware = null, requ
   // above: DFlash2 named runs it with that many requests; Auto keeps the MTP for several.)
   if ((drafter ?? ((values.drafting ?? config.drafting) === 'dflash2' ? 'dflash2' : null)) === 'dflash2') return { slots: 1, batchMtp: false, explicit: false, requested, note: DFLASH2_NOTE, slotGb: slot };
   const cards = (hardware?.gpus ?? []).filter(g => facts.gpus.includes(g.index)).map(g => Number(g.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
+  // (fork) the card the engine puts the experts on: the run config's first card, not the hardware list's first
+  const mainCard = (hardware?.gpus ?? []).find(g => g.index === facts.gpus[0]);
   // Without a hardware read nothing can be sized: one at a time is the safe default (a number can still be chosen).
   if (!cards.length) return { slots: PARALLEL_POLICY === 'fixed' ? requested : 1, batchMtp: false, explicit: false, requested, note: null, slotGb: slot };
   // fork: Qwen3.6 in the hybrid mode: one request at a time (a number the person chose is kept above)
-  if (facts.family === 'q36' && q36Hybrid(cards, modelGb)) return { slots: 1, batchMtp: false, explicit: false, requested, note: null, slotGb: slot };
+  if (facts.family === 'q36' && mainCard && q36Hybrid([Number(mainCard.vram_gb)], modelGb)) return { slots: 1, batchMtp: false, explicit: false, requested, note: null, slotGb: slot };
   const total = cards.reduce((a, b) => a + b, 0);
   const oneCard = facts.gpus.length === 1 && cards.length === 1;
   const soloCache = Math.max(0, total - (FIRST_CARD_OTHER_GB - MTP_VRAM_GB + (facts.mtp ? MTP_VRAM_GB : 0)) - NEXT_CARD_OTHER_GB * (cards.length - 1));

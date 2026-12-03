@@ -225,6 +225,10 @@ test('fork: Qwen3.6-35B-A3B in the hybrid mode (the file and the engine do not f
   assert.equal(slots(16, 8192, null), 1);
   // a number the person chose stays
   assert.equal(chooseParallel({ config: q36(8192, { parallel: 3 }), hardware: hw(16), modelGb: 16.0 }).slots, 3);
+  // the card the run config names first decides, not the hardware list's first (GPU 1 32 GB, GPU 0 16 GB, gpu [1, 0])
+  const two = { gpus: [{ index: 0, vram_gb: 16 }, { index: 1, vram_gb: 32 }] };
+  assert.ok(chooseParallel({ config: q36(8192, { gpu: [1, 0] }), hardware: two, modelGb: 16.0 }).slots > 1, 'the 32 GB main card holds it');
+  assert.equal(chooseParallel({ config: q36(8192, { gpu: [0, 1] }), hardware: two, modelGb: 16.0 }).slots, 1, 'the 16 GB main card does not');
   // a Flash-Next model on the same card keeps the usual sizing
   assert.equal(chooseParallel({ config: cfg(8192), hardware: hw(16), modelGb: 16.0 }).slots, chooseParallel({ config: cfg(8192), hardware: hw(16) }).slots);
 });
