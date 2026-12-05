@@ -6,10 +6,11 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createNativeControl, PROMPT_LIBRARY_MIB } from '../server/native-control.mjs';
+import { createNativeControl, PROMPT_LIBRARY_MIB, PROMPT_LIBRARY_DISK_MIB } from '../server/native-control.mjs';
 
-test('the library is 2 GiB', () => {
+test('the library is 2 GiB in RAM and 8 GiB on disk', () => {
   assert.equal(PROMPT_LIBRARY_MIB, 2048);
+  assert.equal(PROMPT_LIBRARY_DISK_MIB, 8192);
 });
 
 test('a qwen35moe load gets --prompt-library beside --prompt-cache; the run config\'s own word stays; --batch gets neither', async t => {
@@ -77,11 +78,13 @@ test('a qwen35moe load gets --prompt-library beside --prompt-cache; the run conf
   assert.equal(after(a1, '--prompt-cache'), '6');
   assert.equal(after(a1, '--prompt-library'), '2048');
   assert.equal(a1.filter(a => a === '--prompt-library').length, 1);
+  assert.equal(after(a1, '--prompt-library-disk'), '8192');
+  assert.equal(after(a1, '--prompt-library-dir'), join(dataDir, 'prompt-library', 'q36'), 'one folder per model under the host data folder');
 
   const a2 = await load('q36off');
   assert.equal(after(a2, '--prompt-library'), '0', 'the run config\'s 0 stays');
   assert.equal(a2.filter(a => a === '--prompt-library').length, 1);
 
   const a3 = await load('q36batch');
-  assert.ok(!a3.includes('--prompt-library'), 'several sessions: no prompt cache, no library');
+  assert.ok(!a3.includes('--prompt-library') && !a3.includes('--prompt-library-dir'), 'several sessions: no prompt cache, no library');
 });

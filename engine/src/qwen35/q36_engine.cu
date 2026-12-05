@@ -61,6 +61,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -5702,10 +5703,13 @@ struct Serve {
     // conversation, so the other system prompts were read again from token 0 every time.  An entry is a system prompt's
     // tokens, the recurrent state after it (Engine::state_out) and its K / V cells [0, L) (Engine::kv_copy): a request
     // that starts with it gets both back on the card and reads only the rest.  Least recently used goes first.
+    // --prompt-library-dir DIR --prompt-library-disk MIB: every entry is also written to DIR (a background thread, a
+    // temporary file renamed when whole), read back when RAM no longer holds it and after a restart.  A file names the
+    // model's size, the K / V format and the state's size: one written for anything else is deleted, never loaded.
     struct LibEntry {
         std::vector<int32_t> ids;
-        std::vector<float> state;
-        std::vector<char> kv;
+        std::shared_ptr<std::vector<float>> state;
+        std::shared_ptr<std::vector<char>> kv;
         int32_t rdelta = 0;
         uint64_t used = 0;
         size_t bytes = 0;
@@ -5713,13 +5717,225 @@ struct Serve {
     std::vector<LibEntry> lib;
     uint64_t lib_budget = 0;          // bytes (0: off)
     uint64_t lib_bytes = 0;
-    uint64_t lib_hits = 0, lib_saves = 0;
+    uint64_t lib_hits = 0, lib_saves = 0, lib_disk_hits = 0;
     bool lib_big_said = false;
+
+    struct DiskEntry {
+        std::string name;             // <hash>.plib in lib_dir
+        std::vector<int32_t> ids;
+        uint64_t bytes = 0;
+        uint64_t used = 0;            // order of use (the file's time at the scan, then a counter above it)
+        bool pending = false;         // queued or being written
+    };
+    std::string lib_dir;
+    uint64_t lib_disk_budget = 0;     // bytes (0: no disk)
+    uint64_t lib_model_bytes = 0;     // the model file's size, part of the fingerprint
+    uint64_t disk_bytes = 0, disk_clock = 0;
+    std::vector<DiskEntry> disk;      // guarded by wmu (the writer thread marks entries written)
+    struct WriteJob {
+        std::string name;
+        std::vector<int32_t> ids;
+        std::shared_ptr<std::vector<float>> state;
+        std::shared_ptr<std::vector<char>> kv;
+        int32_t rdelta = 0;
+    };
+    std::mutex wmu;
+    std::condition_variable wcv;
+    std::deque<WriteJob> wq;
+    std::thread writer;
+    bool wstop = false;
+
+    static constexpr char kLibMagic[8] = {'S', 'Q', '3', '6', 'P', 'L', 'B', '1'};
+    struct LibHeader {
+        char magic[8];
+        uint64_t fingerprint;
+        uint64_t state_floats;
+        uint64_t cell_bytes;
+        int32_t kv_mode;
+        int32_t rdelta;
+        uint64_t n_ids;
+    };
+    uint64_t lib_fingerprint() const {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { for (int i = 0; i < 8; ++i) { h ^= (v >> (8 * i)) & 0xff; h *= 1099511628211ull; } };
+        mix(lib_model_bytes);
+        mix((uint64_t) E.m->g.n_embd);
+        mix((uint64_t) E.state_floats());
+        mix((uint64_t) E.kv_cell_bytes());
+        mix((uint64_t) (int64_t) E.kv_mode);
+        return h;
+    }
+    static std::string lib_name(const std::vector<int32_t>& ids) {
+        uint64_t h = 1469598103934665603ull;
+        for (int32_t t : ids)
+            for (int i = 0; i < 4; ++i) { h ^= ((uint32_t) t >> (8 * i)) & 0xff; h *= 1099511628211ull; }
+        char buf[40];
+        std::snprintf(buf, sizeof buf, "%016llx-%zu.plib", (unsigned long long) h, ids.size());
+        return buf;
+    }
+    bool disk_on() const { return lib_budget > 0 && lib_disk_budget > 0 && !lib_dir.empty(); }
+
+    /// At the start: the entries DIR holds for this model (headers and tokens only), the rest deleted.
+    void disk_scan() {
+        if (!disk_on()) return;
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::create_directories(lib_dir, ec);
+        if (ec) {
+            std::fprintf(stderr, "strata-q36: prompt library: the folder %s cannot be made (%s): no disk copies\n", lib_dir.c_str(),
+                         ec.message().c_str());
+            lib_disk_budget = 0;
+            return;
+        }
+        const uint64_t fp = lib_fingerprint();
+        const uint64_t nf = E.state_floats(), cb = E.kv_cell_bytes();
+        std::vector<std::pair<uint64_t, DiskEntry>> found;
+        std::vector<fs::path> files;   // (listed first: files are removed below)
+        for (const auto& it : fs::directory_iterator(lib_dir, ec)) files.push_back(it.path());
+        for (const fs::path& p : files) {
+            const std::string ext = p.extension().string();
+            if (ext == ".tmp") { fs::remove(p, ec); continue; }   // a write the engine's end cut short
+            if (ext != ".plib") continue;
+            bool good = false;
+            DiskEntry d;
+            if (std::FILE* f = std::fopen(p.string().c_str(), "rb")) {
+                LibHeader h{};
+                if (std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(h.magic, kLibMagic, 8) == 0 && h.fingerprint == fp &&
+                    h.state_floats == nf && h.cell_bytes == cb && h.kv_mode == (int32_t) E.kv_mode && h.n_ids > 0 && h.n_ids < (1ull << 24)) {
+                    d.ids.resize((size_t) h.n_ids);
+                    good = std::fread(d.ids.data(), 4, d.ids.size(), f) == d.ids.size();
+                }
+                std::fclose(f);
+            }
+            const uint64_t want = sizeof(LibHeader) + d.ids.size() * 4 + nf * 4 + d.ids.size() * cb;
+            if (!good || fs::file_size(p, ec) != want || p.filename().string() != lib_name(d.ids)) { fs::remove(p, ec); continue; }
+            d.name = p.filename().string();
+            d.bytes = want;
+            const auto t = fs::last_write_time(p, ec);
+            found.push_back({(uint64_t) t.time_since_epoch().count(), std::move(d)});
+        }
+        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::lock_guard<std::mutex> lk(wmu);
+        for (auto& f : found) {
+            f.second.used = ++disk_clock;
+            disk_bytes += f.second.bytes;
+            disk.push_back(std::move(f.second));
+        }
+        disk_trim(0);
+        std::fprintf(stderr, "strata-q36: prompt library: %zu system prompts on disk (%.0f of %.0f MiB) in %s\n", disk.size(),
+                     (double) disk_bytes / (1 << 20), (double) lib_disk_budget / (1 << 20), lib_dir.c_str());
+    }
+    /// Room for `bytes` more on disk: the least recently used files go (wmu held).
+    void disk_trim(uint64_t bytes) {
+        namespace fs = std::filesystem;
+        while (!disk.empty() && disk_bytes + bytes > lib_disk_budget) {
+            int v = -1;
+            for (int i = 0; i < (int) disk.size(); ++i)
+                if (!disk[(size_t) i].pending && (v < 0 || disk[(size_t) i].used < disk[(size_t) v].used)) v = i;
+            if (v < 0) break;   // (only writes in flight)
+            std::error_code ec;
+            fs::remove(fs::path(lib_dir) / disk[(size_t) v].name, ec);
+            disk_bytes -= disk[(size_t) v].bytes;
+            disk.erase(disk.begin() + v);
+        }
+    }
+    void writer_loop() {
+        namespace fs = std::filesystem;
+        for (;;) {
+            WriteJob job;
+            {
+                std::unique_lock<std::mutex> lk(wmu);
+                wcv.wait(lk, [&] { return wstop || !wq.empty(); });
+                if (wq.empty()) return;
+                job = std::move(wq.front());
+                wq.pop_front();
+            }
+            const fs::path fin = fs::path(lib_dir) / job.name, tmp = fs::path(lib_dir) / (job.name + ".tmp");
+            bool ok = false;
+            if (std::FILE* f = std::fopen(tmp.string().c_str(), "wb")) {
+                LibHeader h{};
+                std::memcpy(h.magic, kLibMagic, 8);
+                h.fingerprint = lib_fingerprint();
+                h.state_floats = job.state->size();
+                h.cell_bytes = E.kv_cell_bytes();
+                h.kv_mode = (int32_t) E.kv_mode;
+                h.rdelta = job.rdelta;
+                h.n_ids = job.ids.size();
+                ok = std::fwrite(&h, sizeof h, 1, f) == 1 && std::fwrite(job.ids.data(), 4, job.ids.size(), f) == job.ids.size() &&
+                     std::fwrite(job.state->data(), 4, job.state->size(), f) == job.state->size() &&
+                     std::fwrite(job.kv->data(), 1, job.kv->size(), f) == job.kv->size();
+                ok = (std::fclose(f) == 0) && ok;
+            }
+            std::error_code ec;
+            if (ok) {
+                fs::rename(tmp, fin, ec);
+                ok = !ec;
+            }
+            if (!ok) fs::remove(tmp, ec);
+            std::lock_guard<std::mutex> lk(wmu);
+            auto it = std::find_if(disk.begin(), disk.end(), [&](const DiskEntry& d) { return d.name == job.name; });
+            if (it == disk.end()) {
+                fs::remove(fin, ec);   // (dropped while it was written)
+            } else if (!ok) {
+                disk_bytes -= it->bytes;
+                disk.erase(it);
+                std::fprintf(stderr, "strata-q36: prompt library: a disk copy could not be written in %s\n", lib_dir.c_str());
+            } else {
+                it->pending = false;
+            }
+        }
+    }
+    /// A RAM entry also goes to disk (unless it is there): queued for the writer thread.
+    void disk_put(const LibEntry& e) {
+        if (!disk_on()) return;
+        const std::string name = lib_name(e.ids);
+        const uint64_t bytes = sizeof(LibHeader) + e.ids.size() * 4 + e.state->size() * 4 + e.kv->size();
+        std::lock_guard<std::mutex> lk(wmu);
+        for (DiskEntry& d : disk)
+            if (d.name == name && d.ids == e.ids) { d.used = ++disk_clock; return; }
+        if (bytes > lib_disk_budget) return;
+        disk_trim(bytes);
+        if (disk_bytes + bytes > lib_disk_budget) return;
+        DiskEntry d;
+        d.name = name;
+        d.ids = e.ids;
+        d.bytes = bytes;
+        d.used = ++disk_clock;
+        d.pending = true;
+        disk_bytes += bytes;
+        disk.push_back(std::move(d));
+        wq.push_back(WriteJob{name, e.ids, e.state, e.kv, e.rdelta});
+        wcv.notify_one();
+    }
+    /// The longest written disk entry that starts `ids` and holds more than `have` tokens: its name and length ("" if none).
+    std::pair<std::string, size_t> disk_best(const std::vector<int32_t>& ids, size_t have) {
+        if (!disk_on()) return {"", 0};
+        std::lock_guard<std::mutex> lk(wmu);
+        const DiskEntry* b = nullptr;
+        for (const DiskEntry& d : disk)
+            if (!d.pending && d.ids.size() > have && (!b || d.ids.size() > b->ids.size()) && starts(d.ids, ids)) b = &d;
+        return b ? std::make_pair(b->name, b->ids.size()) : std::make_pair(std::string(), (size_t) 0);
+    }
+
+    /// Room in RAM for `bytes` more: the least recently used entries go.
+    void lib_room(size_t bytes) {
+        while (!lib.empty() && lib_bytes + bytes > lib_budget) {
+            size_t v = 0;
+            for (size_t i = 1; i < lib.size(); ++i)
+                if (lib[i].used < lib[v].used) v = i;
+            lib_bytes -= lib[v].bytes;
+            lib.erase(lib.begin() + (long) v);
+        }
+    }
 
     void lib_add(int64_t L, const std::vector<int32_t>& ids) {
         if (lib_budget == 0 || L <= 0) return;
         for (LibEntry& e : lib)
-            if ((int64_t) e.ids.size() == L && std::equal(e.ids.begin(), e.ids.end(), ids.begin())) { e.used = ++ckpt_clock; return; }
+            if ((int64_t) e.ids.size() == L && std::equal(e.ids.begin(), e.ids.end(), ids.begin())) {
+                e.used = ++ckpt_clock;
+                disk_put(e);
+                return;
+            }
         const size_t nf = E.state_floats(), kb = (size_t) L * E.kv_cell_bytes();
         const size_t bytes = nf * 4 + kb + (size_t) L * 4;
         if (bytes > lib_budget) {
@@ -5730,18 +5946,12 @@ struct Serve {
             }
             return;
         }
-        while (!lib.empty() && lib_bytes + bytes > lib_budget) {
-            size_t v = 0;
-            for (size_t i = 1; i < lib.size(); ++i)
-                if (lib[i].used < lib[v].used) v = i;
-            lib_bytes -= lib[v].bytes;
-            lib.erase(lib.begin() + (long) v);
-        }
+        lib_room(bytes);
         if (!ram_for(bytes)) return;
         LibEntry e;
         try {
-            e.state.resize(nf);
-            e.kv.resize(kb);
+            e.state = std::make_shared<std::vector<float>>(nf);
+            e.kv = std::make_shared<std::vector<char>>(kb);
         } catch (const std::bad_alloc&) {
             return;
         }
@@ -5750,14 +5960,72 @@ struct Serve {
         e.used = ++ckpt_clock;
         e.bytes = bytes;
         const auto t0 = Clock::now();
-        E.state_out(e.state.data());
-        E.kv_copy(0, L, e.kv.data(), true);
+        E.state_out(e.state->data());
+        E.kv_copy(0, L, e.kv->data(), true);
         lib_bytes += bytes;
         ++lib_saves;
+        disk_put(e);
         lib.push_back(std::move(e));
         std::fprintf(stderr, "strata-q36: prompt library: kept a system prompt of %lld tokens (%.0f MiB in %.0f ms; %zu kept, "
                      "%.0f of %.0f MiB)\n", (long long) L, (double) bytes / (1 << 20), ms_since(t0), lib.size(),
                      (double) lib_bytes / (1 << 20), (double) lib_budget / (1 << 20));
+    }
+
+    /// A disk entry into RAM (checked against its header and tokens again): the new entry, or nullptr.
+    LibEntry* disk_load(const std::string& name, const std::vector<int32_t>& ids) {
+        namespace fs = std::filesystem;
+        const auto t0 = Clock::now();
+        const fs::path p = fs::path(lib_dir) / name;
+        const uint64_t nf = E.state_floats(), cb = E.kv_cell_bytes();
+        LibEntry e;
+        bool ok = false;
+        if (std::FILE* f = std::fopen(p.string().c_str(), "rb")) {
+            LibHeader h{};
+            if (std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(h.magic, kLibMagic, 8) == 0 && h.fingerprint == lib_fingerprint() &&
+                h.state_floats == nf && h.cell_bytes == cb && h.kv_mode == (int32_t) E.kv_mode && h.n_ids > 0 && h.n_ids <= ids.size()) {
+                const size_t L = (size_t) h.n_ids, bytes = nf * 4 + L * cb + L * 4;
+                if (bytes <= lib_budget) {
+                    lib_room(bytes);
+                    if (ram_for(bytes)) {
+                        try {
+                            e.ids.resize(L);
+                            e.state = std::make_shared<std::vector<float>>(nf);
+                            e.kv = std::make_shared<std::vector<char>>(L * cb);
+                            ok = std::fread(e.ids.data(), 4, L, f) == L && std::equal(e.ids.begin(), e.ids.end(), ids.begin()) &&
+                                 std::fread(e.state->data(), 4, nf, f) == nf && std::fread(e.kv->data(), 1, L * cb, f) == L * cb;
+                        } catch (const std::bad_alloc&) {
+                            ok = false;
+                        }
+                        e.rdelta = h.rdelta;
+                        e.bytes = bytes;
+                    }
+                }
+            }
+            std::fclose(f);
+        }
+        {
+            std::lock_guard<std::mutex> lk(wmu);
+            auto it = std::find_if(disk.begin(), disk.end(), [&](const DiskEntry& d) { return d.name == name; });
+            if (it != disk.end()) {
+                if (ok) it->used = ++disk_clock;
+                else if (!it->pending) {   // a file that no longer reads: gone
+                    std::error_code ec;
+                    fs::remove(p, ec);
+                    disk_bytes -= it->bytes;
+                    disk.erase(it);
+                }
+            }
+        }
+        if (!ok) return nullptr;
+        std::error_code ec;
+        fs::last_write_time(p, fs::file_time_type::clock::now(), ec);   // (the order of use after a restart)
+        e.used = ++ckpt_clock;
+        lib_bytes += e.bytes;
+        ++lib_disk_hits;
+        lib.push_back(std::move(e));
+        std::fprintf(stderr, "strata-q36: prompt library: a system prompt of %zu tokens read from disk in %.0f ms\n",
+                     lib.back().ids.size(), ms_since(t0));
+        return &lib.back();
     }
 
     /// The longest entry that starts `ids` and holds more than `have` tokens, or nullptr.
@@ -5765,6 +6033,10 @@ struct Serve {
         LibEntry* b = nullptr;
         for (LibEntry& e : lib)
             if (e.ids.size() > have && (!b || e.ids.size() > b->ids.size()) && starts(e.ids, ids)) b = &e;
+        const size_t ram = b ? b->ids.size() : have;
+        const auto d = disk_best(ids, std::max(have, ram));
+        if (!d.first.empty())
+            if (LibEntry* got = disk_load(d.first, ids)) return got;
         return b;
     }
 
@@ -5783,15 +6055,15 @@ struct Serve {
         checks.clear();
         const int64_t L = (int64_t) e.ids.size();
         guard_held(L);
-        E.kv_copy(0, L, e.kv.data(), false);
-        E.state_in(e.state.data(), L, e.rdelta);
+        E.kv_copy(0, L, e.kv->data(), false);
+        E.state_in(e.state->data(), L, e.rdelta);
         ss.live.assign(e.ids.begin(), e.ids.end());
         ss.imgs.clear();
         e.used = ++ckpt_clock;
         ++lib_hits;
         Ckpt c;   // the system prompt's checkpoint of this conversation (its cells below L are now the session's)
         try {
-            c.state = e.state;
+            c.state = *e.state;
             c.ids = e.ids;
             c.rdelta = e.rdelta;
             c.root = true;
@@ -5800,9 +6072,19 @@ struct Serve {
         } catch (const std::bad_alloc&) {
         }
         std::fprintf(stderr, "strata-q36: prompt library: a system prompt of %lld tokens from RAM in %.0f ms (%llu of %llu "
-                     "requests so far; %zu kept, %.0f MiB)\n", (long long) L, ms_since(t0), (unsigned long long) lib_hits,
-                     (unsigned long long) (lib_hits + lib_saves), lib.size(), (double) lib_bytes / (1 << 20));
+                     "requests so far, %llu of them from disk; %zu kept, %.0f MiB)\n", (long long) L, ms_since(t0),
+                     (unsigned long long) lib_hits, (unsigned long long) (lib_hits + lib_saves), (unsigned long long) lib_disk_hits,
+                     lib.size(), (double) lib_bytes / (1 << 20));
         return (size_t) L;
+    }
+
+    ~Serve() {
+        {
+            std::lock_guard<std::mutex> lk(wmu);
+            wstop = true;
+        }
+        wcv.notify_all();
+        if (writer.joinable()) writer.join();
     }
 
     /// Before a solo text request is read: the longest held start of `ids` - the live tokens (`reuse`), a checkpoint,
@@ -6473,10 +6755,13 @@ struct Serve {
                          (double) E.kv_cell_bytes() / 1024, (unsigned long long) (ckpt_floor >> 20));
         if (lib_budget > 0 && !ckpt_on())
             std::fprintf(stderr, "strata-q36: --prompt-library needs --prompt-cache and one session: off\n");
-        else if (lib_budget > 0)
+        else if (lib_budget > 0) {
             std::fprintf(stderr, "strata-q36: prompt library: system prompts of %lld tokens or more kept in RAM, up to %.0f MiB "
                          "(%.0f KiB a token plus %.0f MiB each), least recently used first out\n", (long long) ckpt_root,
                          (double) lib_budget / (1 << 20), (double) E.kv_cell_bytes() / 1024, (double) E.state_floats() * 4 / (1 << 20));
+            disk_scan();
+            if (disk_on()) writer = std::thread([this] { writer_loop(); });
+        }
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         std::printf("READY %d stop\n", E.ctx);
@@ -6527,9 +6812,13 @@ struct Serve {
     }
 };
 
-int serve(Engine& E, int prompt_cache, int32_t turn_token, int64_t prompt_cache_root, int prompt_library_mib) {
+int serve(Engine& E, int prompt_cache, int32_t turn_token, int64_t prompt_cache_root, int prompt_library_mib,
+          const std::string& prompt_library_dir, int prompt_library_disk_mib, uint64_t model_bytes) {
     Serve sv(E);
     sv.lib_budget = (uint64_t) std::max(0, std::min(262144, prompt_library_mib)) << 20;
+    sv.lib_dir = prompt_library_dir;
+    sv.lib_disk_budget = (uint64_t) std::max(0, std::min(1048576, prompt_library_disk_mib)) << 20;
+    sv.lib_model_bytes = model_bytes;
     sv.ckpt_max = std::max(0, std::min(16, prompt_cache));
     sv.turn_token = turn_token;
     sv.ckpt_root = std::max<int64_t>(0, prompt_cache_root);
@@ -6550,6 +6839,8 @@ int strata::qwen35::run(int argc, char** argv) {
     int32_t turn_token = 248045;
     int64_t prompt_cache_root = 2048;
     int prompt_library_mib = 0;   // --prompt-library MIB (fork): system prompts kept in RAM, see Serve::LibEntry
+    std::string prompt_library_dir;   // --prompt-library-dir DIR: their disk copies (with --prompt-library-disk MIB)
+    int prompt_library_disk_mib = 0;
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -6600,6 +6891,8 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--turn-token") turn_token = (int32_t) std::atoi(next().c_str());
         else if (a == "--prompt-cache-root") prompt_cache_root = std::atoll(next().c_str());
         else if (a == "--prompt-library") prompt_library_mib = std::atoi(next().c_str());
+        else if (a == "--prompt-library-dir") prompt_library_dir = next();
+        else if (a == "--prompt-library-disk") prompt_library_disk_mib = std::atoi(next().c_str());
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             // the K / V cache's width: fp32 (default, the engine's own), fp16 (half), fp8/int8 (quarter) or fp4 (rotated q4_0).
             const std::string v = a == "--kv" ? next() : a.substr(5);
@@ -6778,7 +7071,12 @@ int strata::qwen35::run(int argc, char** argv) {
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
-    if (serve_mode) return serve(E, prompt_cache, turn_token, prompt_cache_root, prompt_library_mib);
+    if (serve_mode) {
+        std::error_code size_ec;
+        const uint64_t model_bytes = (uint64_t) std::filesystem::file_size(model, size_ec);
+        return serve(E, prompt_cache, turn_token, prompt_cache_root, prompt_library_mib, prompt_library_dir, prompt_library_disk_mib,
+                     size_ec ? 0 : model_bytes);
+    }
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));

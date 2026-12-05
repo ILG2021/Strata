@@ -40,6 +40,7 @@ import { announcedContext, effectiveContext, announcedContextNote } from './anno
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 /** fork: the q36 engine's system prompt library (--prompt-library MIB), added beside --prompt-cache. */
 export const PROMPT_LIBRARY_MIB=2048;
+export const PROMPT_LIBRARY_DISK_MIB=8192;
 /** The owner-approved words (11-15) when the draft layer cannot be downloaded offline and no other drafter runs: the Terminal's strata_control/drafting.py MTP_OFFLINE_NOTE. */
 export const MTP_OFFLINE_NOTE="There is no internet connection, so the draft layer can't be downloaded now. The model starts without it.";
 /** FIX-APP A3: while the drafter (DFlash2, about 1.2 GB) is fetched during the first "Tune & start chatting" (or any load that fetches it), the step says so in plain words, with the size
@@ -113,6 +114,8 @@ export const ENGINE_NOT_RECOGNISED='Strata didn’t recognise an engine for this
 export function createNativeControl({directory,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,implicitDownloads=true,offline=()=>false,lockWaitMs=60000,lockPollMs=2000,statfsImpl=statfsSync,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata')}={}){
  mkdirSync(directory,{recursive:true});
  const settingsPath=join(directory,'native-host.json');
+ /** fork: the q36 system prompt library's disk copies of one model (--prompt-library-dir). */
+ const promptLibraryDir=model=>join(directory,'prompt-library',String(model??'model').replace(/[^A-Za-z0-9._-]/g,'_'));
  let preferences=readJson(settingsPath,{repo:defaultRepo});
  /* The installed app keeps models in its own `models` folder: the data folder (models, packs) is the installation itself, whatever was saved before. */
  const modelsFixed=!!control&&process.env.STRATA_MODELS_FIXED==='1'&&!!process.env.STRATA_MODELS_DIR;
@@ -623,6 +626,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
      (its K / V cells and recurrent state, about 10 KiB a token plus 60 MiB) and a later request that starts with it reads only the rest. 2 GiB, least
      recently used out; a --prompt-library the file names (0 turns it off) stays. Needs the prompt cache above (one session). */
   if(launch.arch==='qwen35moe'&&Array.isArray(launch.args)&&launch.args.some(a=>String(a)==='--prompt-cache')&&!launch.args.some(a=>String(a)==='--prompt-library'||String(a).startsWith('--prompt-library=')))launch.args=[...launch.args,'--prompt-library',String(PROMPT_LIBRARY_MIB)];
+  /* ... and its disk copies (8 GiB, least recently used out), one folder per model under the host's data folder: read back after RAM drops one and after a restart. */
+  if(launch.arch==='qwen35moe'&&Array.isArray(launch.args)&&launch.args.some(a=>String(a)==='--prompt-library')&&!launch.args.some(a=>String(a)==='--prompt-library-dir'))launch.args=[...launch.args,'--prompt-library-dir',promptLibraryDir(args.model),...(launch.args.some(a=>String(a)==='--prompt-library-disk')?[]:['--prompt-library-disk',String(PROMPT_LIBRARY_DISK_MIB)])];
   return {cfg:launch,resources,visionPreferences,parallelChoice,parallelNote};
  }
  /* One drafter per run. Control (strata_control/drafting.py) says which one this load runs and whether its file is on this computer: the plan of the saved model file with the choice the Load carries. */
