@@ -5755,10 +5755,13 @@ struct Serve {
         int32_t rdelta;
         uint64_t n_ids;
     };
+    uint64_t lib_fp = 0, lib_cell_bytes = 0;   // set once at the start (disk_scan), before the writer thread runs
+    std::string lib_model_id;         // the model file's name and modification time, part of the fingerprint
     uint64_t lib_fingerprint() const {
         uint64_t h = 1469598103934665603ull;
         auto mix = [&](uint64_t v) { for (int i = 0; i < 8; ++i) { h ^= (v >> (8 * i)) & 0xff; h *= 1099511628211ull; } };
         mix(lib_model_bytes);
+        for (unsigned char c : lib_model_id) { h ^= c; h *= 1099511628211ull; }
         mix((uint64_t) E.m->g.n_embd);
         mix((uint64_t) E.state_floats());
         mix((uint64_t) E.kv_cell_bytes());
@@ -5780,6 +5783,13 @@ struct Serve {
         if (!disk_on()) return;
         namespace fs = std::filesystem;
         std::error_code ec;
+        if (lib_model_bytes == 0) {   // (the model file's size could not be read: no fingerprint to trust)
+            std::fprintf(stderr, "strata-q36: prompt library: the model file's size cannot be read: no disk copies\n");
+            lib_disk_budget = 0;
+            return;
+        }
+        lib_cell_bytes = E.kv_cell_bytes();
+        lib_fp = lib_fingerprint();
         fs::create_directories(lib_dir, ec);
         if (ec) {
             std::fprintf(stderr, "strata-q36: prompt library: the folder %s cannot be made (%s): no disk copies\n", lib_dir.c_str(),
@@ -5787,14 +5797,15 @@ struct Serve {
             lib_disk_budget = 0;
             return;
         }
-        const uint64_t fp = lib_fingerprint();
-        const uint64_t nf = E.state_floats(), cb = E.kv_cell_bytes();
+        const uint64_t fp = lib_fp;
+        const uint64_t nf = E.state_floats(), cb = lib_cell_bytes;
         std::vector<std::pair<uint64_t, DiskEntry>> found;
         std::vector<fs::path> files;   // (listed first: files are removed below)
         for (const auto& it : fs::directory_iterator(lib_dir, ec)) files.push_back(it.path());
         for (const fs::path& p : files) {
             const std::string ext = p.extension().string();
-            if (ext == ".tmp") { fs::remove(p, ec); continue; }   // a write the engine's end cut short
+            const std::string fname = p.filename().string();
+            if (ext == ".tmp" && fname.size() > 9 && fname.compare(fname.size() - 9, 9, ".plib.tmp") == 0) { fs::remove(p, ec); continue; }   // a write the engine's end cut short
             if (ext != ".plib") continue;
             bool good = false;
             DiskEntry d;
@@ -5855,9 +5866,9 @@ struct Serve {
             if (std::FILE* f = std::fopen(tmp.string().c_str(), "wb")) {
                 LibHeader h{};
                 std::memcpy(h.magic, kLibMagic, 8);
-                h.fingerprint = lib_fingerprint();
+                h.fingerprint = lib_fp;
                 h.state_floats = job.state->size();
-                h.cell_bytes = E.kv_cell_bytes();
+                h.cell_bytes = lib_cell_bytes;
                 h.kv_mode = (int32_t) E.kv_mode;
                 h.rdelta = job.rdelta;
                 h.n_ids = job.ids.size();
@@ -5971,44 +5982,47 @@ struct Serve {
                      (double) lib_bytes / (1 << 20), (double) lib_budget / (1 << 20));
     }
 
-    /// A disk entry into RAM (checked against its header and tokens again): the new entry, or nullptr.
+    /// A disk entry into RAM (checked against its header and tokens again): the new entry, or nullptr.  Nothing in RAM is
+    /// dropped unless the file has been read whole; the file is deleted only when it does not read (not for lack of room).
     LibEntry* disk_load(const std::string& name, const std::vector<int32_t>& ids) {
         namespace fs = std::filesystem;
         const auto t0 = Clock::now();
         const fs::path p = fs::path(lib_dir) / name;
-        const uint64_t nf = E.state_floats(), cb = E.kv_cell_bytes();
+        const uint64_t nf = E.state_floats(), cb = lib_cell_bytes;
         LibEntry e;
-        bool ok = false;
+        bool ok = false, invalid = false;
         if (std::FILE* f = std::fopen(p.string().c_str(), "rb")) {
             LibHeader h{};
-            if (std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(h.magic, kLibMagic, 8) == 0 && h.fingerprint == lib_fingerprint() &&
+            if (std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(h.magic, kLibMagic, 8) == 0 && h.fingerprint == lib_fp &&
                 h.state_floats == nf && h.cell_bytes == cb && h.kv_mode == (int32_t) E.kv_mode && h.n_ids > 0 && h.n_ids <= ids.size()) {
                 const size_t L = (size_t) h.n_ids, bytes = nf * 4 + L * cb + L * 4;
-                if (bytes <= lib_budget) {
-                    lib_room(bytes);
-                    if (ram_for(bytes)) {
-                        try {
-                            e.ids.resize(L);
-                            e.state = std::make_shared<std::vector<float>>(nf);
-                            e.kv = std::make_shared<std::vector<char>>(L * cb);
-                            ok = std::fread(e.ids.data(), 4, L, f) == L && std::equal(e.ids.begin(), e.ids.end(), ids.begin()) &&
-                                 std::fread(e.state->data(), 4, nf, f) == nf && std::fread(e.kv->data(), 1, L * cb, f) == L * cb;
-                        } catch (const std::bad_alloc&) {
-                            ok = false;
-                        }
-                        e.rdelta = h.rdelta;
-                        e.bytes = bytes;
+                if (bytes <= lib_budget && ram_for(bytes)) {
+                    try {
+                        e.ids.resize(L);
+                        e.state = std::make_shared<std::vector<float>>(nf);
+                        e.kv = std::make_shared<std::vector<char>>(L * cb);
+                        ok = std::fread(e.ids.data(), 4, L, f) == L && std::equal(e.ids.begin(), e.ids.end(), ids.begin()) &&
+                             std::fread(e.state->data(), 4, nf, f) == nf && std::fread(e.kv->data(), 1, L * cb, f) == L * cb;
+                        invalid = !ok;
+                    } catch (const std::bad_alloc&) {
+                        ok = false;   // (no room: the file stays)
                     }
+                    e.rdelta = h.rdelta;
+                    e.bytes = bytes;
                 }
+            } else {
+                invalid = true;
             }
             std::fclose(f);
+        } else {
+            invalid = true;
         }
         {
             std::lock_guard<std::mutex> lk(wmu);
             auto it = std::find_if(disk.begin(), disk.end(), [&](const DiskEntry& d) { return d.name == name; });
             if (it != disk.end()) {
                 if (ok) it->used = ++disk_clock;
-                else if (!it->pending) {   // a file that no longer reads: gone
+                else if (invalid && !it->pending) {   // a file that no longer reads: gone
                     std::error_code ec;
                     fs::remove(p, ec);
                     disk_bytes -= it->bytes;
@@ -6019,6 +6033,7 @@ struct Serve {
         if (!ok) return nullptr;
         std::error_code ec;
         fs::last_write_time(p, fs::file_time_type::clock::now(), ec);   // (the order of use after a restart)
+        lib_room(e.bytes);   // (only now: the entry is whole)
         e.used = ++ckpt_clock;
         lib_bytes += e.bytes;
         ++lib_disk_hits;
@@ -6028,16 +6043,20 @@ struct Serve {
         return &lib.back();
     }
 
-    /// The longest entry that starts `ids` and holds more than `have` tokens, or nullptr.
+    /// The longest entry that starts `ids` and holds more than `have` tokens, or nullptr (a disk entry longer than the
+    /// RAM's best is loaded first).
     LibEntry* lib_best(const std::vector<int32_t>& ids, size_t have) {
-        LibEntry* b = nullptr;
-        for (LibEntry& e : lib)
-            if (e.ids.size() > have && (!b || e.ids.size() > b->ids.size()) && starts(e.ids, ids)) b = &e;
-        const size_t ram = b ? b->ids.size() : have;
-        const auto d = disk_best(ids, std::max(have, ram));
+        auto ram_best = [&]() -> LibEntry* {
+            LibEntry* b = nullptr;
+            for (LibEntry& e : lib)
+                if (e.ids.size() > have && (!b || e.ids.size() > b->ids.size()) && starts(e.ids, ids)) b = &e;
+            return b;
+        };
+        const LibEntry* b = ram_best();
+        const auto d = disk_best(ids, std::max(have, b ? b->ids.size() : (size_t) 0));
         if (!d.first.empty())
             if (LibEntry* got = disk_load(d.first, ids)) return got;
-        return b;
+        return ram_best();   // (found again: a pointer into `lib` is not kept across a load)
     }
 
     /// The session continues from a library entry: the conversation it holds moves aside first (as for a prompt that
@@ -6813,12 +6832,24 @@ struct Serve {
 };
 
 int serve(Engine& E, int prompt_cache, int32_t turn_token, int64_t prompt_cache_root, int prompt_library_mib,
-          const std::string& prompt_library_dir, int prompt_library_disk_mib, uint64_t model_bytes) {
+          const std::string& prompt_library_dir, int prompt_library_disk_mib, const std::string& model_path) {
     Serve sv(E);
     sv.lib_budget = (uint64_t) std::max(0, std::min(262144, prompt_library_mib)) << 20;
     sv.lib_dir = prompt_library_dir;
     sv.lib_disk_budget = (uint64_t) std::max(0, std::min(1048576, prompt_library_disk_mib)) << 20;
-    sv.lib_model_bytes = model_bytes;
+    if (sv.lib_budget > 0 && sv.lib_disk_budget > 0 && !sv.lib_dir.empty()) {   // (the disk copies' fingerprint; never stops a start)
+        namespace fs = std::filesystem;
+        try {
+            std::error_code ec;
+            const uint64_t size = (uint64_t) fs::file_size(model_path, ec);
+            sv.lib_model_bytes = ec ? 0 : size;
+            const auto when = fs::last_write_time(model_path, ec);
+            sv.lib_model_id = fs::path(model_path).filename().string() + "@" +
+                              (ec ? std::string("?") : std::to_string((long long) when.time_since_epoch().count()));
+        } catch (const std::exception&) {
+            sv.lib_model_bytes = 0;   // (disk_scan then turns the disk copies off)
+        }
+    }
     sv.ckpt_max = std::max(0, std::min(16, prompt_cache));
     sv.turn_token = turn_token;
     sv.ckpt_root = std::max<int64_t>(0, prompt_cache_root);
@@ -7071,12 +7102,8 @@ int strata::qwen35::run(int argc, char** argv) {
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
-    if (serve_mode) {
-        std::error_code size_ec;
-        const uint64_t model_bytes = (uint64_t) std::filesystem::file_size(model, size_ec);
-        return serve(E, prompt_cache, turn_token, prompt_cache_root, prompt_library_mib, prompt_library_dir, prompt_library_disk_mib,
-                     size_ec ? 0 : model_bytes);
-    }
+    if (serve_mode)
+        return serve(E, prompt_cache, turn_token, prompt_cache_root, prompt_library_mib, prompt_library_dir, prompt_library_disk_mib, model);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
