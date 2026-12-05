@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import './system-ca.mjs';        // #3722: the operating system's certificates, before any HTTPS request
 import { createCloudflare } from './cloudflare.mjs';
 import { createConnectorInstaller } from './cloudflared-install.mjs';
 import { findRunningConnector } from './cloudflared-find.mjs';
-import { openArtifact } from './artifacts.mjs';
+import { openArtifact, sweepIncomingEngines, sweepPreviews } from './artifacts.mjs';
 import { saveSnapshot } from './snapshot.mjs';
 import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
@@ -15,6 +16,8 @@ import { parseSkillFile } from './skill-files.mjs';
 import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
 import { withPlainStatus } from './plain-status.mjs';
+import { skipAutoTitle } from './title-policy.mjs';
+import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
  * Strata engine host.
  *
@@ -39,6 +42,7 @@ import * as models from './models.mjs';
 import * as engine from './engine.mjs';
 import * as monitor from './monitor.mjs';
 import * as serving from './serving.mjs';
+import { createRequestGuard } from './request-guard.mjs';
 import * as store from './store.mjs';
 import { createChatStore, drainChatStore, storeFailure, validChatId } from './chat-store.mjs';
 import { makePrivateDir } from './private-file.mjs';
@@ -53,9 +57,11 @@ import { createNativeDrops } from './native-drop.mjs';
 import { RequestQueue } from './request-queue.mjs';
 import { selectSkills, withSkills, historyWithSkills } from './skill-selection.mjs';
 import { prepareOversized } from './oversize.mjs';
-import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, createAttachments } from './chat-files.mjs';
+import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createSystemPrompt, systemPromptFile } from './system-prompt.mjs';
+import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
+import { isQwen4Instance, qwen4EffortWord } from './qwen4.mjs';
 import { checkUpdates, checkAppUpdates, engineFirstRun } from './updates.mjs';
 import { plainNoModel } from './no-model-text.mjs';
 import { createAppUi } from './app-ui.mjs';
@@ -64,9 +70,10 @@ import { createImageModels } from './image-models.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { connectOpenCode } from './opencode-connect.mjs';
-import { contentSecurityPolicy, foreignApiRequest, hostAllowed } from './request-guard.mjs';
+import { contentSecurityPolicy } from './request-guard.mjs';   // (fork: the page's policy; the guard is upstream's createRequestGuard)
 import { OFFLINE_ON, readOffline } from './network-mode.mjs';
 import { MANUAL_UPDATES } from './manual-updates.mjs';
+import { createDownloads } from './downloads.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -149,6 +156,7 @@ function shellState() {
     tray: desktop && process.platform !== 'linux',
     port: PORT, defaultPort: DEFAULT_PORT,
     pinnedPort: saved.port || null, minimizeToTray: saved.tray,
+    autoStart: saved.autoStart === true,
     portNotice: parsePortNotice(process.env.STRATA_PORT_NOTICE),
   };
 }
@@ -171,6 +179,7 @@ if (control) {
     return answer && !answer.usable && bundledWrongMake ? { ...answer, notice: bundledWrongMake, wrongMake: true } : answer;
   };
 }
+const fileDownloads=createDownloads({control});
 const native=createNativeControl({control,ready:bundledEngine,appUpdater,implicitDownloads:false,offline:()=>readOffline(componentsDirectory()),hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
 let storageChanging = false;
 let modelOperations = 0;
@@ -193,7 +202,7 @@ const boot = await hardware.detect({ force: true });
 models.init(hub);
 engine.init(hub);
 monitor.init(hub, boot);
-monitor.setLiveProbe(() => native.hasLive());
+monitor.setLiveProbe(() => native.hasActiveWork());
 serving.init(hub, { port: PORT, host: HOST });
 runtimeModels=createRuntimeModels({hardware:()=>hardware.cachedHardware()??boot,library:()=>models.library(),requests:()=>serving.state().requests,real:models.REAL,changed:value=>{
   if(!models.REAL){const primary=value.instances.find(i=>i.id===value.defaultId);if(store.get().loaded!==(primary?.variantId??null))store.update({loaded:primary?.variantId??null});}
@@ -333,7 +342,8 @@ for the choice being made.`,
       });
     }
   }
-  return [...bundled, ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
+  const removed = new Set(Array.isArray(store.get().removedSkills) ? store.get().removedSkills : []);
+  return [...bundled.filter(s => !removed.has(s.id)), ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
 }
 
 let skillState = skills().map((s) => ({
@@ -427,7 +437,16 @@ let workspaces = loadWorkspaces();
 const chatAttachments = createAttachments();
 const nativeDrops = createNativeDrops();
 const uploads = createUploads({ dir: join(store.DATA_DIR, 'uploads'), folderOf: chatId => chatRoot(chatId), attachments: chatAttachments });
-try { uploads.sweep(); } catch { /* best effort */ }
+const PREVIEWS_DIR = join(store.HOME, 'previews');
+const INCOMING_ENGINE_DIR = join(store.DATA_DIR, 'incoming-engine');
+function runHousekeeping() {
+  try { uploads.sweep(); } catch { /* best effort */ }
+  try { sweepPreviews(PREVIEWS_DIR); } catch { /* best effort */ }
+  try { sweepIncomingEngines(INCOMING_ENGINE_DIR); } catch { /* best effort */ }
+}
+runHousekeeping();
+const housekeepingTimer = setInterval(runHousekeeping, 6 * 3600_000);
+housekeepingTimer.unref?.();
 const chatFolders = createChatFolders({ file: join(store.DATA_DIR, 'chat-folders.json') });
 /* The person's own rules for every answer (#5084), added to the chat's prompt. */
 const userRules = createUserRules({ file: rulesFile(store.DATA_DIR) });
@@ -498,7 +517,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const thinkKey=String(thinking).toLowerCase();const effortWord=hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[systemPrompt.current(),userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[systemPrompt.current(),userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -730,20 +749,18 @@ await cloudflare.inspect();
 
 /* --------------------------------------------------------------- routing --- */
 
+const guard = createRequestGuard({ port: PORT, bind: HOST, allowV1Auth: req => !!store.get().serving?.apiKey && serving.authorized(req) });
 const server = http.createServer(async (req, res) => {
   const url = requestUrl(req);
   if (!url) return badRequest(res);   // #4397: a bad Host or request target is a 400, never an unhandled rejection
   const path = url.pathname;
   const method = req.method ?? 'GET';
 
-  // Privacy audit 2026-11-24: a name pointed at this computer (DNS rebinding) is not this host, and only the model API (/v1/, its own rules in
-  // openai()) may be read by a page of another origin; the host's own API never carries CORS headers.
-  if (!hostAllowed(url)) return error(res, 403, 'Open Strata at 127.0.0.1 or localhost.');
-  if (path.startsWith('/v1/')) {
-    res.setHeader('access-control-allow-origin', '*');
-    res.setHeader('access-control-allow-headers', 'content-type, authorization, x-api-key, x-strata-client');
-    res.setHeader('access-control-allow-methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-  }
+  // #7130: who may use this listener from a browser (request-guard.mjs): this PC's own names as Host, the host's own page as Origin, the page's
+  // token on every change, and CORS for /v1 only. A preflight is answered only when its page is allowed to send the request that follows.
+  for (const [name, value] of Object.entries(guard.cors(req, path))) res.setHeader(name, value);
+  const refused = guard.refusal(req, path, method);
+  if (refused) return error(res, refused.status, refused.message, { code: refused.code });
   if (method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -751,7 +768,6 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    if (path.startsWith('/api/') && foreignApiRequest(req)) return error(res, 403, 'Open the local Strata app to use host controls.');
     if (path.startsWith('/api/')) {
       const modelOperation = !['GET', 'OPTIONS'].includes(method) && /^\/api\/(models|local-models|runtime|image-models|engine|native)(\/|$)/.test(path) && !['/api/runtime/plan', '/api/engine/validate', '/api/local-models/inspect'].includes(path);
       if (modelOperation) modelOperations++;
@@ -802,7 +818,8 @@ async function api(req, res, path, method, url) {
         const saved = await trackChatSave(async () => {
           const text = (await readRaw(req, 256 * 1024 * 1024)).toString('utf8');
           const base = req.headers['x-strata-base-rev'];
-          return chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null });
+          const saveMode = req.headers['x-strata-save-mode'];
+          return chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null, durable: saveMode !== 'checkpoint' });
         });
         hub.send('chats', { id, rev: saved.rev, from });
         return json(res, 200, saved);
@@ -821,6 +838,7 @@ async function api(req, res, path, method, url) {
   if (storageChanging && !['GET', 'OPTIONS'].includes(method)) return error(res, 409, 'Wait for the model folder check to finish.');
   // --- events -------------------------------------------------------------
   if (path === '/api/events') return hub.add(res);
+  // (fork: no visual browser, agent memory or workspace search routes: the agent and its tool servers are not in this build)
   if(path.startsWith('/api/native')){try{
   if(path==='/api/native'&&method==='GET')return json(res,200,await native.refresh(url.searchParams.get('refresh')==='1'));
   if(path==='/api/native'&&method==='PATCH')return json(res,200,await native.configure(await readBody(req)));
@@ -830,6 +848,8 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/model-port'&&method==='POST')return json(res,200,native.saveModelPort((await readBody(req))?.port??null));
   if(path==='/api/native/prompt-cache-spread'&&method==='GET')return json(res,200,native.promptCacheSpread());
   if(path==='/api/native/prompt-cache-spread'&&method==='POST')return json(res,200,native.savePromptCacheSpread((await readBody(req))?.enabled??null));
+  if(path==='/api/native/auto-load'&&method==='GET')return json(res,200,native.autoLoad());
+  if(path==='/api/native/auto-load'&&method==='POST')return json(res,200,native.saveAutoLoad((await readBody(req))?.enabled===true));
   if(path==='/api/native/directory'&&method==='POST')return json(res,200,native.setDownloadDirectory((await readBody(req)).directory));
   /* Settings > Storage > Models folder: pick (or type) a folder, say what it means, then start the choice. Copying is Control's (strata models move). */
   if(path==='/api/native/models-folder/plan'&&method==='POST'){
@@ -866,6 +886,22 @@ async function api(req, res, path, method, url) {
    if(picked.unavailable){const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});};
    if(picked.cancelled)return json(res,200,{cancelled:true});
    return json(res,200,{path:picked.path,preview:await native.localPreview(picked.path)});}
+  /* "Use model files I have" (Control's `strata scan`: by content, read only) and the Downloads panel (`strata downloads`: a background queue). */
+  if(path==='/api/native/files/scan'&&method==='POST'){
+   const body=await readBody(req);
+   const typed=await typedFolder(body.path,{isAbsolute,fileType:/\.(gguf|strata)$/i});
+   const picked=typed?{path:typed}:await chooseFolder('Choose the folder that holds your model files');
+   if(picked.unavailable){const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});}
+   if(picked.cancelled)return json(res,200,{cancelled:true});
+   return json(res,200,{path:picked.path,scan:await fileDownloads.scan(picked.path,{dest:body.dest||null,pictures:body.pictures!==false,draft:body.draft!==false,loop:body.loop===true})});}
+  if(path==='/api/native/files/verify'&&method==='POST')return json(res,202,fileDownloads.startVerify((await readBody(req)).path));
+  if(path.startsWith('/api/native/files/verify/')&&method==='GET')return json(res,200,fileDownloads.verifyStatus(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
+  if(path.startsWith('/api/native/files/verify/')&&method==='DELETE')return json(res,200,fileDownloads.cancelVerify(decodeURIComponent(path.slice('/api/native/files/verify/'.length))));
+  if(path==='/api/native/downloads'&&method==='GET')return json(res,200,await fileDownloads.list());
+  if(path==='/api/native/downloads'&&method==='POST')return json(res,202,{item:await fileDownloads.add(await readBody(req))});
+  if(path==='/api/native/downloads/clear'&&method==='POST')return json(res,200,await fileDownloads.clear());
+  {const m=/^\/api\/native\/downloads\/([\w.-]+)\/(pause|resume|cancel)$/.exec(path);
+   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));return json(res,200,{item:await fileDownloads[m[2]](m[1],body?.discard===true)});}}
   if(path==='/api/native/benchmark'&&method==='GET')return json(res,200,native.benchmarkReport());
   /* The auto-tuner's saved tunings (Strata Control's presets, shared with the Terminal). Starting a tune or a re-check is POST /api/native/operations with kind autotune / recheck. */
   if(path==='/api/native/tune/status'&&method==='GET')return json(res,200,await native.tuneStatus({model:url.searchParams.get('model'),resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined}));
@@ -882,7 +918,7 @@ async function api(req, res, path, method, url) {
   const nativeSettings=/^\/api\/native\/models\/([a-z0-9_.-]+)\/settings$/.exec(path);
   /* Expert mode shows what will actually run: the saved tuning's values come with the settings (null when none applies or unreadable). */
   if(nativeSettings&&method==='GET'){const settings=native.settings(nativeSettings[1]);let tuned=null;try{const t=await native.tuneEffective({model:nativeSettings[1],resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined});tuned=t.applied?t:null;}catch{tuned=null;}return json(res,200,{...settings,tuned,hints:await native.settingsHints?.(nativeSettings[1])});}
-  if(nativeSettings&&method==='PATCH')return json(res,200,native.save(nativeSettings[1],await readBody(req)));
+  if(nativeSettings&&method==='PATCH'){const saved=native.save(nativeSettings[1],await readBody(req));Promise.resolve(native.refresh?.(true)).catch(()=>{/* the next poll reads it */});return json(res,200,saved);}   /* the Models page reads the saved choices (Draft layer, Expert skip) from the installed list: read it again, or it shows the old choice until the next poll */
   // Fork: "Connect OpenCodeFork" writes this model (its API name is the model id) into OpenCodeFork's config; the same model again replaces its entry
   const nativeOpenCode=/^\/api\/native\/models\/([a-z0-9_.-]+)\/opencode$/.exec(path);
   if(nativeOpenCode&&method==='POST'){const body=await readBody(req);return json(res,200,connectOpenCode({model:nativeOpenCode[1],name:typeof body?.name==='string'?body.name:undefined,context:body?.context??openCodeContext(nativeOpenCode[1]),baseURL:`http://127.0.0.1:${PORT}/v1`,apiKey:store.get().serving?.apiKey||undefined}));}
@@ -964,6 +1000,7 @@ async function api(req, res, path, method, url) {
     if (!tasks.list().some(t => t.id === id)) return error(res, 404, 'Task not found.');
     try {
       if (method === 'PATCH' && !action) return json(res, 200, tasks.put(await readBody(req), id));
+      if (method === 'DELETE' && !action) return json(res, 200, tasks.remove(id));
       if (method === 'POST' && action === 'run') { if (tasks.list().find(t => t.id === id)?.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
       if (method === 'POST' && action === 'stop') { tasks.stop(id); return json(res, 200, { stopped:true }); }
     } catch (e) { return error(res, 400, e.message); }
@@ -1041,7 +1078,7 @@ async function api(req, res, path, method, url) {
   if (dropGet && method === 'GET') {
     const file = nativeDrops.take(dropGet[1]);
     if (!file) return error(res, 404, 'That file is no longer available. Drop it again.');
-    res.writeHead(200, { 'content-type': file.type, 'content-length': file.bytes.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(file.bytes); return undefined;
+    res.writeHead(200, fileResponseHeaders(file.type, file.bytes.length)); res.end(file.bytes); return undefined;
   }
 
   if (path === '/api/setup' && method === 'GET') return json(res, 200, setupState());
@@ -1075,8 +1112,13 @@ async function api(req, res, path, method, url) {
     const folder = join(store.DATA_DIR, 'incoming-engine');
     mkdirSync(folder, { recursive: true, mode: 0o700 });
     const target = join(folder, name);
-    await pipeline(req, createWriteStream(target, { mode: 0o600 }));
-    return json(res, 202, native.operation('install-engine-file', { path: target }));
+    try {
+      await pipeline(req, createWriteStream(target, { mode: 0o600 }));
+      return json(res, 202, native.operation('install-engine-file', { path: target }));
+    } catch (err) {
+      try { rmSync(target, { force: true }); } catch { /* best effort */ }
+      throw err;
+    }
   }
   // Fork: no update check (StrataFork, its engine and Control are one package, installed and updated by hand: nothing is fetched from a release).
   if (path === '/api/updates/check' && method === 'GET') return error(res, 410, MANUAL_UPDATES);
@@ -1390,7 +1432,7 @@ async function api(req, res, path, method, url) {
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   if (path === '/api/files/raw' && method === 'GET') {
-    try { const f = rawFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path')); res.writeHead(200, { 'content-type': f.mime, 'content-length': f.bytes.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(f.bytes); return undefined; }
+    try { const f = rawFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path')); res.writeHead(200, fileResponseHeaders(f.mime, f.bytes.length)); res.end(f.bytes); return undefined; }
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   /* A message too large for the model's window, made small enough to send: its text as a file in the chat's folder, or a shortened preview (oversize.mjs). */
@@ -1460,6 +1502,7 @@ async function api(req, res, path, method, url) {
     if (id === workspaces[0]?.id) {
       return error(res, 400, 'The first workspace cannot be removed.');
     }
+    const removed = workspaces.find((w) => w.id === id);
     workspaces = workspaces.filter((w) => w.id !== id);
     saveWorkspaces();
     return json(res, 200, { ok: true });
@@ -1485,6 +1528,7 @@ async function api(req, res, path, method, url) {
   if (path === '/api/shell/prefs' && method === 'POST') {
     const b = await readBody(req);
     try { writeShellPrefs(b); } catch (e) { return error(res, 400, e.message); }
+    if ('autoStart' in (b ?? {}) && shellNotifier) void shellNotifier.setAutoStart(b.autoStart === true).catch(() => {});
     return json(res, 200, shellState());
   }
   if (path === '/api/shell/notify' && method === 'POST') {
@@ -1492,12 +1536,49 @@ async function api(req, res, path, method, url) {
     if (!shellNotifier || typeof b.title !== 'string') return json(res, 200, { shown: false });
     try { return json(res, 200, await shellNotifier.notify({ title: b.title, body: String(b.body ?? '') })); } catch { return json(res, 200, { shown: false }); }
   }
+  if (path === '/api/shell/title' && method === 'POST') {
+    const b = await readBody(req);
+    if (!shellNotifier || typeof b.title !== 'string') return json(res, 200, { updated: false });
+    try { return json(res, 200, await shellNotifier.setTitle(b.title)); } catch { return json(res, 200, { updated: false }); }
+  }
+  if (path === '/api/chat/title' && method === 'POST') {
+    const b = await readBody(req);
+    const prompt = String(b?.prompt ?? '').trim();
+    if (!prompt) return error(res, 400, 'prompt is required');
+    const answer = String(b?.answer ?? '').trim();
+    const messages = buildTitleMessages(prompt, answer);
+    let instance = null;
+    if (native.hasLive() || b?.nativeModelId) {
+      try { instance = native.resolveInstance(b?.nativeModelId ?? native.state().defaultId); } catch { instance = null; }
+    }
+    if (instance && skipAutoTitle(instance)) return json(res, 200, { title: null });   // one slot: the request would replace the chat the agent works in (title-policy.mjs)
+    if (instance) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${instance.port}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${instance.key}` },
+          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify({ model: instance.apiModelId, messages, temperature: 0.2, reasoning_effort: 'none', max_tokens: 24, stream: false }),
+        });
+        if (!r.ok) return json(res, 200, { title: null });
+        const payload = await r.json().catch(() => null);
+        const content = payload?.choices?.[0]?.message?.content ?? '';
+        return json(res, 200, { title: cleanGeneratedTitle(content) });
+      } catch {
+        return json(res, 200, { title: null });
+      }
+    }
+    return json(res, 200, { title: null });
+  }
+  /* A page that has just loaded asks which chats have a turn running (a reload does not stop a turn), and takes one over again: the catch-up
+     of what was said while no page was there, then the live frames, as on /api/chat/stream. A turn that ended while the page was away
+     (the page names it by requestId) is sent once, whole. 404 when there is nothing to take over. */
 
   // --- chat ---------------------------------------------------------------
   if (path === '/api/chat/stream' && method === 'POST') {
     const body = await readBody(req,12*1024*1024);
     let images;try{const named=Array.isArray(body.imageIds)&&body.imageIds.length?uploads.dataUrls(typeof body.sessionId==='string'?body.sessionId:'',body.imageIds):[];images=validateChatImages([...(Array.isArray(body.images)?body.images:[]),...named]);}catch(e){return error(res,400,e.message);}
-    if(images.length){let selected;try{selected=native.resolveInstance(body.nativeModelId??native.state().defaultId);}catch(e){return error(res,409,e.message);}if(!selected.vision)return error(res,409,'This model was started without picture reading. Open Models, turn on Read pictures and load it again, or choose a model that reads pictures.');}
+    if(images.length){let selected;try{selected=native.resolveInstance(body.nativeModelId??native.state().defaultId);}catch(e){return error(res,409,e.message);}if(!selected.vision)return error(res,409,selected.visionReady===false?'Picture reading for this version comes later.':'This model was started without picture reading. Open Models, turn on Read pictures and load it again, or choose a model that reads pictures.');}
     const message = String(body.message ?? '').trim();
     if (!message) return error(res, 400, 'message is required');
     /* Which workspace the caller is in, so a skill narrowed to one project
@@ -1745,6 +1826,14 @@ async function staticFile(req, res, path) {
     file = index;
   }
 
+  if (basename(file) === 'index.html') {
+    // #7130: the page carries this launch's token (only for the host's own page) and may not be framed by another site (a click on a framed page).
+    const html = readFileSync(file, 'utf8');
+    const body = Buffer.from(guard.mayHaveToken(req) ? guard.inject(html) : html, 'utf8');
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-length': body.length, 'x-frame-options': 'SAMEORIGIN', 'content-security-policy': "frame-ancestors 'self'" });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
   const type = MIME[extname(file)] ?? 'application/octet-stream';
   const size=statSync(file).size;
   const page=extname(file)==='.html'?{'content-security-policy':contentSecurityPolicy(readFileSync(file,'utf8')),'permissions-policy':'microphone=(), camera=(), geolocation=()'}:{};
@@ -1777,12 +1866,14 @@ server.listen(PORT, HOST, () => {
   // A9: the first read of this PC (the graphics cards, the engine, the models: a few seconds) starts now, while the window is still opening,
   // instead of when the first page asks. The first-run "Your model" step then often finds the list ready. It reads only; nothing is downloaded.
   if (control && process.env.STRATA_PACKAGED === '1') Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
+  if (process.env.STRATA_PACKAGED !== '1' && (native.hasPendingResume?.() || (control && native.autoLoad().enabled))) Promise.resolve(native.refresh(false)).catch(() => {});
 });
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
 let stopping=false;
 const shutdown = async () => {
   if(stopping)return;stopping=true;
+  clearInterval(housekeepingTimer);
   clearInterval(taskTimer);tasks.close();
   const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
   server.close();

@@ -10,19 +10,25 @@ import type { Session } from '../lib/types';
 import { attachChatPhoto } from '../lib/chat-photos';
 import { uploadChatFile, FILE_ACCEPT } from '../lib/chat-attach-file';
 import { useNative } from '../lib/native';
+import { QWEN4_EFFORT_MENU, QWEN4_DEFAULT_EFFORT_MENU, isQwen4Model } from '../lib/qwen4';
 import { pictureStatus } from '../lib/pictures';
 import { busyDropKind } from '../lib/busy-drop';
 const efforts = ['Off', 'Low', 'Medium', 'High', 'Max'];
 const hy4Efforts = ['Off', 'High', 'Max'];
+/** Ling-3.2-Air has no thinking levels (any level thinks): Off, or On (sent as High). It does not think in a chat that never chose. */
+const lingEfforts = ['Off', 'High'];
+/** Qwen4-35B-A3B has four effort levels, never collapsed: Off, Low, High, X-High (src/lib/qwen4.ts). A chat that never chose starts on High, the model's own default. */
+const qwen4Efforts = QWEN4_EFFORT_MENU;
 /** The most tokens a reply may spend thinking (the server's reasoning_budget_tokens); 0 = no limit. */
 const THINKING_BUDGETS: [number, string][] = [[0, 'No limit'], [2048, '2K'], [8192, '8K'], [32768, '32K']];
 const textTypes = /\.(txt|md|markdown|csv|tsx?|jsx?|py|json|css|rs|go|sh|html?|ya?ml|toml|xml|log)$/i;
 const photoTypes = /\.(png|jpe?g|webp|gif|svg)$/i;
-export function ComposerControls({ session, onPreview, onAttach, onError, onSlash, streaming }: {
+export function ComposerControls({ session, onPreview, onAttach, onAttachFile, onError, onSlash, streaming }: {
     session: Session | null;
     onPreview: (a: PreviewArtifact) => void;
     streaming: boolean;
     onAttach: (name: string, text: string) => void;
+    onAttachFile?: (file: { name: string; kind: 'pdf' }) => void;
     onError: (error: string) => void;
     onSlash: () => void;
 }) {
@@ -40,8 +46,10 @@ export function ComposerControls({ session, onPreview, onAttach, onError, onSlas
     const pictures = pictureStatus(native);
     const isHy4Active = !!nativeModel && (nativeModel.arch === 'hy4flash' || /^hy4-flash/i.test(nativeModel.model) || /^hy4-flash/i.test(nativeModel.apiModelId ?? ''));
     const isInklingActive = !!nativeModel && (nativeModel.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(nativeModel.model) || /^inkling-2-mini/i.test(nativeModel.apiModelId ?? ''));   // Inkling's default level is Low (0.2.21)
-    const activeEfforts = isHy4Active ? hy4Efforts : efforts;
-    const effort = activeEfforts.includes(session?.preferences?.thinking ?? '') ? session!.preferences!.thinking! : (isHy4Active ? 'High' : isInklingActive ? 'Low' : 'Medium');
+    const isLingActive = !!nativeModel && (nativeModel.arch === 'ling32' || /^ling-3\.2-air/i.test(nativeModel.model) || /^ling-3\.2-air/i.test(nativeModel.apiModelId ?? ''));
+    const isQwen4Active = !!nativeModel && (isQwen4Model(nativeModel.arch, nativeModel.model) || isQwen4Model(null, nativeModel.apiModelId));
+    const activeEfforts = isHy4Active ? hy4Efforts : isLingActive ? lingEfforts : isQwen4Active ? qwen4Efforts : efforts;
+    const effort = activeEfforts.includes(session?.preferences?.thinking ?? '') ? session!.preferences!.thinking! : (isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
     const budget = session?.preferences?.thinkingBudget ?? 0;
     const shortcut = MOD === '⌘' ? '⌘⇧A' : 'Ctrl+Shift+A';
     async function openFile(selected: File | undefined) {
@@ -81,7 +89,10 @@ export function ComposerControls({ session, onPreview, onAttach, onError, onSlas
                 if (!directory && session?.id && /\.pdf$/i.test(file.name) && file.size <= 12 * 1024 * 1024) {
                     // A PDF goes to the chat's folder and is named in the next message; "Open a file" still previews it.
                     const saved = await uploadChatFile(file, session.id);
-                    pushToast('success', 'PDF added', `${saved.name} is in this chat. Ask about it in your next message.`);
+                    if (onAttachFile)
+                        onAttachFile({ name: saved.name, kind: 'pdf' });
+                    else
+                        pushToast('success', 'PDF added', `${saved.name} is in this chat. Ask about it in your next message.`);
                     continue;
                 }
                 if (!directory && (photoTypes.test(file.name) || /\.pdf$/i.test(file.name))) {

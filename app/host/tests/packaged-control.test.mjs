@@ -759,7 +759,7 @@ test("onboarding 'use your own GGUF' (#3507, #3424): the models folder the perso
     await f.native.refresh(true);
     f.native.setDownloadDirectory(own);                        // what the first-run folder chooser wrote
     await f.native.plan({ family: 'qwen', model: 'IQ3_S', gguf_dir: own });
-    const sent = f.rpc.at(-1).arguments;
+    const sent = f.rpc.filter(r => r.name === 'strata_install').at(-1).arguments;   // fork: a hardware status read may follow the plan
     assert.equal(sent.gguf_dir, own);
     assert.notEqual(sent.data_dir, own, 'the folder of GGUF files is not the data folder: the packs would be downloaded into it');
     // a folder of GGUF files named like a data folder's models/<tag> hands its Strata folder to the installer

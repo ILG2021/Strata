@@ -13,7 +13,7 @@
  * <install>/engine-bundle/shapes/<shape>/<package folder> (package_engine.py --shape). Each goes to <components>/shapes/<shape>/engine/<folder>,
  * where Control's shape_engine.find() looks, by the same rules. The fork publishes no update feed, so this is how such a model gets its engine.
  */
-import { createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { constants as fsConstants, createReadStream, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -202,6 +202,19 @@ export function wrongMakeNotice(manifest, here) {
 
 /** One engine can ship as several builds of the same backend (CUDA 13 and CUDA 12 differ in the oldest driver they run on). */
 const variantOf = manifest => `${manifest.platform}/${manifest.backend}/${manifest.min_driver?.nvidia ?? ''}`;
+
+/** Copy a file, using APFS copy-on-write cloning (`COPYFILE_FICLONE`) on macOS when supported and falling back to a plain copy. */
+export async function cloneOrCopyFile(src, dest, { platform = process.platform, copy = copyFile } = {}) {
+  if (platform === 'darwin' && fsConstants?.COPYFILE_FICLONE) {
+    try {
+      await copy(src, dest, fsConstants.COPYFILE_FICLONE);
+      return;
+    } catch (err) {
+      if (!['ENOTSUP', 'EXDEV', 'ENOSYS', 'EINVAL'].includes(err?.code)) throw err;
+    }
+  }
+  await copy(src, dest);
+}
 
 /** Does every file the manifest lists exist with its size (and, when `deep`, its SHA-256)? */
 export async function packageIsWhole(folder, manifest, { deep = false } = {}) {
@@ -419,7 +432,7 @@ async function installMainEngine({ bundleDir, components, platform = null, log =
           const target = join(temp, ...rel);
           if (!resolve(target).startsWith(resolve(temp) + sep)) throw new Error('a path leaves the package');
           await mkdir(dirname(target), { recursive: true });
-          await copyFile(join(source, ...rel), target);
+          await cloneOrCopyFile(join(source, ...rel), target);
         }
         if (!(await packageIsWhole(temp, manifest, { deep: true }))) throw new Error('the copy does not match the manifest');
         const finalFolder = join(engineRoot, name);

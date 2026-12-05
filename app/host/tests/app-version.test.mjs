@@ -50,7 +50,8 @@ test('fork: About shows the app version the host passes with the native state, n
   assert.equal(appVersionLabel(appVersionFirst({ appVersion: ' ' }, 'dev'), '0.1.68.1'), '0.1.68.1');   // a source checkout: as before
   const host = await readFile(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   assert.match(host, /appVersion:thisAppVersion\(\),version:packaged\?\(control\.version\?\?null\)/);
-  for (const f of ['../src/app/Sidebar.tsx', '../src/components/SettingsUpdates.tsx', '../src/lib/update-check.ts']) {
+  assert.ok((await readFile(new URL('../src/lib/update-check.ts', import.meta.url), 'utf8')).includes('appVersionFirst({ appVersion: ownAppVer || null }, setupAppVersion)'), 'update-check.ts (merged with the memoised hook of 0.2.28)');
+  for (const f of ['../src/app/Sidebar.tsx', '../src/components/SettingsUpdates.tsx']) {
     assert.match(await readFile(new URL(f, import.meta.url), 'utf8'), /appVersionFirst\(native, useStore\(s => s\.setup\?\.app\.version\)\)/, f);
   }
 });

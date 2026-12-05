@@ -88,13 +88,65 @@ export function folderName(path?: string | null): string | undefined {
 
 /** One plain line from an answer: markdown off, first sentence (or two when the first is tiny), cut at 160 characters. */
 export function plainLine(text: string | undefined | null, max = 160): string {
-  let body = String(text ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/^\s*(#{1,6}|[-*+]|\d+[.)]|>)\s+/gm, '').replace(/[*_`~]/g, '');
+  const raw = String(text ?? '');
+  if (!raw) return '';
+  const cap = Math.max(max * 8, 1600);
+  // Skip complete code fences up front via O(1) indexOf instead of running backtracking [\s\S]*? regexes over 50 KB+ streaming messages.
+  let slice = '';
+  let cursor = 0;
+  while (cursor < raw.length && slice.length < cap) {
+    const open = raw.indexOf('```', cursor);
+    if (open < 0) {
+      slice += raw.slice(cursor, cursor + (cap - slice.length));
+      break;
+    }
+    if (open > cursor) {
+      const take = Math.min(open - cursor, cap - slice.length);
+      slice += raw.slice(cursor, cursor + take);
+      if (slice.length >= cap) break;
+    }
+    const close = raw.indexOf('```', open + 3);
+    if (close < 0) break; // unclosed fence at tail of streaming reply: ignore unclosed code body
+    slice += ' ';
+    cursor = close + 3;
+  }
+  let body = slice.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/^\s*(#{1,6}|[-*+]|\d+[.)]|>)\s+/gm, '').replace(/[*_`~]/g, '');
   body = body.replace(/\s+/g, ' ').trim();
   if (!body) return '';
   const sentence = /^.*?[.!?](?=\s|$)/.exec(body)?.[0] ?? body;
   const two = /^.*?[.!?](?=\s|$)\s*.*?[.!?](?=\s|$)/.exec(body)?.[0] ?? body;
   const pick = sentence.length < 24 && body.length > sentence.length ? two : sentence;
   return pick.length > max ? `${pick.slice(0, max - 1).trimEnd()}…` : pick;
+}
+
+/** Fast O(N) badge count (Waiting for you + Needs attention) for the sidebar without running plainLine() or building BoardCard objects. */
+export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'liveChats' | 'loopChats' | 'now' | 'days'>): number {
+  const { now } = input, window = (input.days ?? BOARD_DAYS) * DAY;
+  const live = new Set(input.liveChats), loops = new Set(input.loopChats);
+  let need = 0;
+  for (const t of input.tasks) {
+    if (t.archived || !t.id || t.status === 'running') continue;
+    const ran = time(t.lastRunAt), fin = time(t.finishedAt) || ran;
+    if (dismissed(t.ackedAt, fin)) continue;
+    if (t.status === 'error' || t.status === 'cancelled' || t.status === 'interrupted') need++;
+  }
+  for (const s of input.sessions) {
+    if (s.archived || s.showcase) continue;
+    if ((loops.has(s.id) && s.loop) || live.has(s.id)) continue;
+    if (s.loop) {
+      const l = s.loop;
+      const why = l.state === 'running' ? 'closed' : l.endedWhy ?? 'closed';
+      const when = l.endedAt ?? time(s.updatedAt);
+      if (dismissed(s.ackedAt, when) || now - when > window) continue;
+      if (why === 'failures') need++;
+      continue;
+    }
+    const when = time(s.updatedAt);
+    const answer = lastAssistant(s);
+    if (!when || now - when > window || dismissed(s.ackedAt, when) || !answer || answer.streaming) continue;
+    if (answer.error) need++;
+  }
+  return need;
 }
 
 function lastAssistant(s: Session) {
@@ -104,6 +156,17 @@ function lastAssistant(s: Session) {
 
 /** Dismissed: the person dismissed it at or after the moment of the thing shown. */
 const dismissed = (ackedAt: string | null | undefined, since: number) => !!ackedAt && time(ackedAt) >= since;
+
+const nextUpcomingAt = (t: Task, now: number): number => {
+  let at = time(t.nextRunAt);
+  if (!at || at >= now || t.status === 'running') return at;
+  const step = t.frequency === 'hourly' ? 3_600_000 : t.frequency === 'weekly' ? 7 * DAY : DAY;
+  if (at < now) at += Math.ceil((now - at) / step) * step;
+  if (t.frequency === 'weekdays') {
+    while ([0, 6].includes(new Date(at).getUTCDay())) at += DAY;
+  }
+  return at;
+};
 
 export function boardCards(input: BoardInput): BoardResult {
   const { now } = input, window = (input.days ?? BOARD_DAYS) * DAY;
@@ -117,7 +180,7 @@ export function boardCards(input: BoardInput): BoardResult {
     if (t.archived || !t.id) continue;
     const base = { key: `task:${t.id}`, source: 'task' as const, id: t.id, title: t.title };
     const ran = time(t.lastRunAt), fin = time(t.finishedAt) || ran;
-    if (t.enabled && t.nextRunAt) upcoming.push({ id: t.id, title: t.title, at: time(t.nextRunAt) });
+    if (t.enabled && t.nextRunAt) upcoming.push({ id: t.id, title: t.title, at: nextUpcomingAt(t, now) });
     if (t.status === 'running') { columns.running.push({ ...base, column: 'running', at: ran, timeKind: 'started', line: plainLine(t.lastLine ?? '') || undefined, busy: true, primary: 'stop-task', menu: ['open-task'] }); continue; }
     if (dismissed(t.ackedAt, fin)) continue;
     const failed = t.status === 'error' || t.status === 'cancelled' || t.status === 'interrupted';

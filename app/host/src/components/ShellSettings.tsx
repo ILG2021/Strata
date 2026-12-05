@@ -14,17 +14,18 @@ export interface ShellState {
     defaultPort: number;
     pinnedPort: number | null;
     minimizeToTray: boolean;
-    portNotice: { wanted: number; used: number; terminal?: boolean } | null;
+    autoStart?: boolean;
+    portNotice: { wanted: number; used: number; terminal?: boolean; reserved?: boolean } | null;
 }
 
-export function useShellState(): [ShellState | null, (patch: { port?: number | null; tray?: boolean }) => Promise<string | null>] {
+export function useShellState(): [ShellState | null, (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => Promise<string | null>] {
     const [shell, setShell] = useState<ShellState | null>(null);
     useEffect(() => {
         let alive = true;
         api.get<ShellState>('/api/shell').then(s => { if (alive) setShell(s); }).catch(() => undefined);
         return () => { alive = false; };
     }, []);
-    const save = async (patch: { port?: number | null; tray?: boolean }) => {
+    const save = async (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => {
         try { setShell(await api.post<ShellState>('/api/shell/prefs', patch)); return null; }
         catch (error) { return error instanceof Error ? error.message : 'The choice was not saved.'; }
     };
@@ -47,12 +48,34 @@ export function NumberQuotesSetting() {
     return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Number quotes")} onClick={() => setNumberQuotes(!on)}/>;
 }
 
-/** Keep the app running in the tray when its window is closed (#3477). Desktop app on Windows and macOS only. */
+/** Settings > General > Hide failed steps (#7184): a failed tool call is not drawn in the conversation. Starts at features.ts HIDE_FAILED_TOOLS_BY_DEFAULT. */
 export function TraySetting({ shell, save }: { shell: ShellState; save: (patch: { tray: boolean }) => Promise<string | null> }) {
     return <button className="st-toggle" role="switch" aria-checked={shell.minimizeToTray} aria-label={tr("Minimise to tray")} onClick={() => void save({ tray: !shell.minimizeToTray })}/>;
 }
 
-/** The port the app's window and local address use (#3402). Empty lets Strata choose; the choice applies the next time Strata starts. */
+/** Start Strata automatically when logging in (opt-in, off by default). */
+export function AutoStartSetting({ shell, save }: { shell: ShellState | null; save: (patch: { autoStart: boolean }) => Promise<string | null> }) {
+    const on = shell?.autoStart === true;
+    return <button className="st-toggle" role="switch" aria-checked={on} disabled={!shell} aria-label={tr("Auto-run Strata at startup")} onClick={() => void save({ autoStart: !on })}/>;
+}
+
+/** Check for updates once per day on startup without downloading anything (opt-in, off by default). */
+export function AutoLoadModelSetting() {
+    const [enabled, setEnabled] = useState<boolean | null>(null);
+    useEffect(() => {
+        let alive = true;
+        api.get<{ enabled: boolean }>('/api/native/auto-load').then(r => { if (alive) setEnabled(r.enabled === true); }).catch(() => { if (alive) setEnabled(false); });
+        return () => { alive = false; };
+    }, []);
+    const on = enabled === true;
+    return <button className="st-toggle" role="switch" aria-checked={on} disabled={enabled === null} aria-label={tr("Auto-load last used model")} onClick={() => {
+        const next = !on;
+        setEnabled(next);
+        void api.post<{ enabled: boolean }>('/api/native/auto-load', { enabled: next }).then(r => setEnabled(r.enabled === true)).catch(() => setEnabled(on));
+    }}/>;
+}
+
+/** Replace the provisional first-message chat title with a short LLM-generated title (opt-in, off by default). */
 export function PortSetting({ shell, save }: { shell: ShellState; save: (patch: { port: number | null }) => Promise<string | null> }) {
     const [text, setText] = useState(shell.pinnedPort ? String(shell.pinnedPort) : ''), [problem, setProblem] = useState(''), ime = useImeKeys();
     useEffect(() => { setText(shell.pinnedPort ? String(shell.pinnedPort) : ''); }, [shell.pinnedPort]);

@@ -1,5 +1,7 @@
 /** Hash router — no dependency, survives static hosting and file:// shells. */
 import { useEffect, useState } from 'react';
+import { endPreviewDeferral } from './recovery';
+import { hydrateInitialUiResume, saveUiResumeSnapshot } from './ui-resume';
 
 export const ROUTES = [
   'setup',
@@ -39,6 +41,7 @@ export function parseLocation(hash: string): Location {
 
 export function useLocation(): Location {
   const [loc, setLoc] = useState<Location>(() => {
+    hydrateInitialUiResume(endPreviewDeferral);
     const initial = parseLocation(window.location.hash);
     normalise(initial);
     return initial;
@@ -47,6 +50,7 @@ export function useLocation(): Location {
     const onHash = () => {
       const next = parseLocation(window.location.hash);
       normalise(next);
+      saveUiResumeSnapshot({ hash: window.location.hash });
       setLoc(next);
     };
     window.addEventListener('hashchange', onHash);

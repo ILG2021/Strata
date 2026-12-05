@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles/kit/tokens.css';
 import './styles/kit/components.css';
 import './styles/app.css';
+import { installHostToken } from './lib/host-token';
 import { App } from './app/App';
 import { installDropGuard } from './components/DropZone';
 import { startRecovery } from './lib/recovery';
@@ -12,6 +13,7 @@ import { loadHighlighter } from './components/SyntaxCode';
 const el = document.getElementById('root');
 if (!el) throw new Error('#root missing');
 
+installHostToken();   // #7130: before any request, the page's changes carry the host's launch secret
 installDropGuard();
 startRecovery();
 
@@ -22,6 +24,11 @@ window.setTimeout(() => {
   const idle: (run: () => void) => void = 'requestIdleCallback' in window ? (run) => window.requestIdleCallback(run, { timeout: 4000 }) : (run) => window.setTimeout(run, 0);
   idle(() => { void loadHighlighter(); });
 }, 3000);
+const syncWindowVisibility = () => {
+  document.documentElement.toggleAttribute('data-window-hidden', document.visibilityState === 'hidden');
+};
+syncWindowVisibility();
+document.addEventListener('visibilitychange', syncWindowVisibility);
 
 void translationsReady().then(() => {
   createRoot(el).render(
@@ -43,6 +50,8 @@ import './styles/board.css';
 import './styles/gpu-roles.css';
 
 import './styles/engine-tab.css';
+
+import './styles/files.css';
 
 // Loaded last: the shared depth, material and interaction treatment. See the
 // header of the file for the order of the layers and why it sits here.
