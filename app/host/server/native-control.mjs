@@ -38,6 +38,8 @@ import { slotCacheMib } from './slot-cache-policy.mjs';
 import { announcedContext, effectiveContext, announcedContextNote } from './announced-context.mjs';
 
 const ROOT=resolve(dirname(fileURLToPath(import.meta.url)),'..');
+/** fork: the q36 engine's system prompt library (--prompt-library MIB), added beside --prompt-cache. */
+export const PROMPT_LIBRARY_MIB=2048;
 /** The owner-approved words (11-15) when the draft layer cannot be downloaded offline and no other drafter runs: the Terminal's strata_control/drafting.py MTP_OFFLINE_NOTE. */
 export const MTP_OFFLINE_NOTE="There is no internet connection, so the draft layer can't be downloaded now. The model starts without it.";
 /** FIX-APP A3: while the drafter (DFlash2, about 1.2 GB) is fetched during the first "Tune & start chatting" (or any load that fetches it), the step says so in plain words, with the size
@@ -617,6 +619,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
   /* fork: Qwen3.6's prompt cache (conversation and system prompt checkpoints) on every card, not only the 8 GB ones setup writes it for; a --prompt-cache the file names (0 turns it off) stays. */
   if(launch.arch==='qwen35moe'&&Array.isArray(launch.args)&&!(Number(launch.parallel)>1)&&!launch.args.some(a=>String(a)==='--prompt-cache'||String(a).startsWith('--prompt-cache=')||String(a)==='--batch'||String(a)==='--slots'))launch.args=[...launch.args,'--prompt-cache','6'];   /* (one session only: the engine ignores it beside --batch) */
+  /* fork: the system prompt library beside it (2026-12-05, owner): API clients switch between many long system prompts; each one read is kept in RAM
+     (its K / V cells and recurrent state, about 10 KiB a token plus 60 MiB) and a later request that starts with it reads only the rest. 2 GiB, least
+     recently used out; a --prompt-library the file names (0 turns it off) stays. Needs the prompt cache above (one session). */
+  if(launch.arch==='qwen35moe'&&Array.isArray(launch.args)&&launch.args.some(a=>String(a)==='--prompt-cache')&&!launch.args.some(a=>String(a)==='--prompt-library'||String(a).startsWith('--prompt-library=')))launch.args=[...launch.args,'--prompt-library',String(PROMPT_LIBRARY_MIB)];
   return {cfg:launch,resources,visionPreferences,parallelChoice,parallelNote};
  }
  /* One drafter per run. Control (strata_control/drafting.py) says which one this load runs and whether its file is on this computer: the plan of the saved model file with the choice the Load carries. */

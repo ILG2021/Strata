@@ -5697,6 +5697,114 @@ struct Serve {
         E.state_out(c.state.data());
         checks.push_back(std::move(c));
     }
+    // ---- --prompt-library MIB (fork; needs --prompt-cache, one session): system prompts kept in RAM across conversations.
+    // An API client with many system prompts (one per task, ~10 k tokens) switches between them: the session holds one
+    // conversation, so the other system prompts were read again from token 0 every time.  An entry is a system prompt's
+    // tokens, the recurrent state after it (Engine::state_out) and its K / V cells [0, L) (Engine::kv_copy): a request
+    // that starts with it gets both back on the card and reads only the rest.  Least recently used goes first.
+    struct LibEntry {
+        std::vector<int32_t> ids;
+        std::vector<float> state;
+        std::vector<char> kv;
+        int32_t rdelta = 0;
+        uint64_t used = 0;
+        size_t bytes = 0;
+    };
+    std::vector<LibEntry> lib;
+    uint64_t lib_budget = 0;          // bytes (0: off)
+    uint64_t lib_bytes = 0;
+    uint64_t lib_hits = 0, lib_saves = 0;
+    bool lib_big_said = false;
+
+    void lib_add(int64_t L, const std::vector<int32_t>& ids) {
+        if (lib_budget == 0 || L <= 0) return;
+        for (LibEntry& e : lib)
+            if ((int64_t) e.ids.size() == L && std::equal(e.ids.begin(), e.ids.end(), ids.begin())) { e.used = ++ckpt_clock; return; }
+        const size_t nf = E.state_floats(), kb = (size_t) L * E.kv_cell_bytes();
+        const size_t bytes = nf * 4 + kb + (size_t) L * 4;
+        if (bytes > lib_budget) {
+            if (!lib_big_said) {
+                lib_big_said = true;
+                std::fprintf(stderr, "strata-q36: prompt library: a system prompt of %lld tokens needs %.0f MiB, more than the "
+                             "library's %.0f MiB: not kept\n", (long long) L, (double) bytes / (1 << 20), (double) lib_budget / (1 << 20));
+            }
+            return;
+        }
+        while (!lib.empty() && lib_bytes + bytes > lib_budget) {
+            size_t v = 0;
+            for (size_t i = 1; i < lib.size(); ++i)
+                if (lib[i].used < lib[v].used) v = i;
+            lib_bytes -= lib[v].bytes;
+            lib.erase(lib.begin() + (long) v);
+        }
+        if (!ram_for(bytes)) return;
+        LibEntry e;
+        try {
+            e.state.resize(nf);
+            e.kv.resize(kb);
+        } catch (const std::bad_alloc&) {
+            return;
+        }
+        e.ids.assign(ids.begin(), ids.begin() + L);
+        e.rdelta = E.sess[(size_t) E.cur].rdelta;
+        e.used = ++ckpt_clock;
+        e.bytes = bytes;
+        const auto t0 = Clock::now();
+        E.state_out(e.state.data());
+        E.kv_copy(0, L, e.kv.data(), true);
+        lib_bytes += bytes;
+        ++lib_saves;
+        lib.push_back(std::move(e));
+        std::fprintf(stderr, "strata-q36: prompt library: kept a system prompt of %lld tokens (%.0f MiB in %.0f ms; %zu kept, "
+                     "%.0f of %.0f MiB)\n", (long long) L, (double) bytes / (1 << 20), ms_since(t0), lib.size(),
+                     (double) lib_bytes / (1 << 20), (double) lib_budget / (1 << 20));
+    }
+
+    /// The longest entry that starts `ids` and holds more than `have` tokens, or nullptr.
+    LibEntry* lib_best(const std::vector<int32_t>& ids, size_t have) {
+        LibEntry* b = nullptr;
+        for (LibEntry& e : lib)
+            if (e.ids.size() > have && (!b || e.ids.size() > b->ids.size()) && starts(e.ids, ids)) b = &e;
+        return b;
+    }
+
+    /// The session continues from a library entry: the conversation it holds moves aside first (as for a prompt that
+    /// shares nothing with it), its cells below the entry's end go to RAM, then the entry's cells and state come back.
+    size_t lib_resume(Engine::Sess& ss, LibEntry& e) {
+        const auto t0 = Clock::now();
+        size_t top = 0;
+        for (const Ckpt& c : checks) top = std::max(top, c.ids.size());
+        if ((int64_t) top >= kCkptMinTokens && (held.empty() || (int64_t) top >= held_top)) {
+            drop_held(nullptr);
+            held = std::move(checks);
+            held_top = (int64_t) top;
+            held_host = 0;
+        }
+        checks.clear();
+        const int64_t L = (int64_t) e.ids.size();
+        guard_held(L);
+        E.kv_copy(0, L, e.kv.data(), false);
+        E.state_in(e.state.data(), L, e.rdelta);
+        ss.live.assign(e.ids.begin(), e.ids.end());
+        ss.imgs.clear();
+        e.used = ++ckpt_clock;
+        ++lib_hits;
+        Ckpt c;   // the system prompt's checkpoint of this conversation (its cells below L are now the session's)
+        try {
+            c.state = e.state;
+            c.ids = e.ids;
+            c.rdelta = e.rdelta;
+            c.root = true;
+            c.made = ++ckpt_clock;
+            checks.push_back(std::move(c));
+        } catch (const std::bad_alloc&) {
+        }
+        std::fprintf(stderr, "strata-q36: prompt library: a system prompt of %lld tokens from RAM in %.0f ms (%llu of %llu "
+                     "requests so far; %zu kept, %.0f MiB)\n", (long long) L, ms_since(t0), (unsigned long long) lib_hits,
+                     (unsigned long long) (lib_hits + lib_saves), lib.size(), (double) lib_bytes / (1 << 20));
+        return (size_t) L;
+    }
+
     /// Before a solo text request is read: the longest held start of `ids` - the live tokens (`reuse`), a checkpoint,
     /// or the moved-out conversation - becomes the session's.  Returns the tokens it holds.
     size_t ckpt_resume(Engine::Sess& ss, const std::vector<int32_t>& ids, size_t reuse) {
@@ -5707,6 +5815,8 @@ struct Serve {
         const size_t have = std::max(reuse, best ? best->ids.size() : (size_t) 0);
         for (const Ckpt& c : held)
             if (c.ids.size() > have && (!hb || c.ids.size() > hb->ids.size()) && starts(c.ids, ids)) hb = &c;
+        if (LibEntry* lb = lib_best(ids, std::max(have, hb ? hb->ids.size() : (size_t) 0)))
+            return lib_resume(ss, *lb);   // --prompt-library: a system prompt kept from another conversation
         auto keep_below = [&](size_t L) {
             checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const Ckpt& c) { return c.ids.size() > L; }),
                          checks.end());
@@ -6179,10 +6289,12 @@ struct Serve {
             int64_t turn_at = -1;
             for (int64_t i = n - 1; i > (int64_t) reuse; --i)
                 if (ids[(size_t) i] == turn_token) { turn_at = i; break; }
-            if (turn_at > 0 && reuse == 0 && ckpt_root > 0)
+            // (fork: also when the read starts after token 0 but before the system prompt's end - two system prompts with
+            // the same opening - so --prompt-library keeps the second one too)
+            if (turn_at > 0 && ckpt_root > 0)
                 for (int64_t i = 1; i < turn_at; ++i)
                     if (ids[(size_t) i] == turn_token) {
-                        if (i >= ckpt_root) cuts.push_back({i, true});
+                        if (i >= ckpt_root && i > (int64_t) reuse) cuts.push_back({i, true});
                         break;
                     }
             if (turn_at >= kCkptMinTokens) cuts.push_back({turn_at, false});
@@ -6211,6 +6323,7 @@ struct Serve {
             got += E.process(ids.data() + reuse + got, want, on_chunk);
             if (got < cut.first - (int64_t) reuse) break;   // cancelled
             add_check(cut.first, ids, cut.second);
+            if (cut.second) lib_add(cut.first, ids);   // --prompt-library: the system prompt, for the other conversations
         }
         if (!cancelled) {
             part0 = got;
@@ -6358,6 +6471,12 @@ struct Serve {
                          "prompt moves out keeps its cache cells in RAM (%.0f KiB a token); RAM floor %llu MiB\n", ckpt_max,
                          (double) E.state_floats() * 4 / (1 << 20), (long long) ckpt_root, (int) turn_token,
                          (double) E.kv_cell_bytes() / 1024, (unsigned long long) (ckpt_floor >> 20));
+        if (lib_budget > 0 && !ckpt_on())
+            std::fprintf(stderr, "strata-q36: --prompt-library needs --prompt-cache and one session: off\n");
+        else if (lib_budget > 0)
+            std::fprintf(stderr, "strata-q36: prompt library: system prompts of %lld tokens or more kept in RAM, up to %.0f MiB "
+                         "(%.0f KiB a token plus %.0f MiB each), least recently used first out\n", (long long) ckpt_root,
+                         (double) lib_budget / (1 << 20), (double) E.kv_cell_bytes() / 1024, (double) E.state_floats() * 4 / (1 << 20));
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         std::printf("READY %d stop\n", E.ctx);
@@ -6408,8 +6527,9 @@ struct Serve {
     }
 };
 
-int serve(Engine& E, int prompt_cache, int32_t turn_token, int64_t prompt_cache_root) {
+int serve(Engine& E, int prompt_cache, int32_t turn_token, int64_t prompt_cache_root, int prompt_library_mib) {
     Serve sv(E);
+    sv.lib_budget = (uint64_t) std::max(0, std::min(262144, prompt_library_mib)) << 20;
     sv.ckpt_max = std::max(0, std::min(16, prompt_cache));
     sv.turn_token = turn_token;
     sv.ckpt_root = std::max<int64_t>(0, prompt_cache_root);
@@ -6429,6 +6549,7 @@ int strata::qwen35::run(int argc, char** argv) {
     int prompt_cache = 0;   // --prompt-cache N (opt-in on this path): conversation checkpoints, see Serve::Ckpt
     int32_t turn_token = 248045;
     int64_t prompt_cache_root = 2048;
+    int prompt_library_mib = 0;   // --prompt-library MIB (fork): system prompts kept in RAM, see Serve::LibEntry
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -6478,6 +6599,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--prompt-cache") prompt_cache = std::atoi(next().c_str());
         else if (a == "--turn-token") turn_token = (int32_t) std::atoi(next().c_str());
         else if (a == "--prompt-cache-root") prompt_cache_root = std::atoll(next().c_str());
+        else if (a == "--prompt-library") prompt_library_mib = std::atoi(next().c_str());
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
             // the K / V cache's width: fp32 (default, the engine's own), fp16 (half), fp8/int8 (quarter) or fp4 (rotated q4_0).
             const std::string v = a == "--kv" ? next() : a.substr(5);
@@ -6656,7 +6778,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
-    if (serve_mode) return serve(E, prompt_cache, turn_token, prompt_cache_root);
+    if (serve_mode) return serve(E, prompt_cache, turn_token, prompt_cache_root, prompt_library_mib);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
