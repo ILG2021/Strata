@@ -177,16 +177,6 @@ SOURCES = ("auto", "huggingface")
 HF_FILE = re.compile(r"^https?://[^/]+/(?P<repo>[^/]+/[^/]+)/resolve/(?P<rev>[^/]+)/(?P<path>.+)$")
 
 
-def reachable(url: str, timeout: float = 5.0) -> bool:
-    """Whether `url` answers a HEAD request with success (2xx, after redirects) within `timeout` seconds."""
-    try:
-        _urlopen(urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-setup"}),
-                               timeout=timeout).close()
-        return True
-    except OSError:                                    # HTTPError too: an error page is not the file
-        return False
-
-
 def model_source() -> str:
     """Always "huggingface": huggingface.co at the pinned revisions, or the mirror in HF_ENDPOINT chosen on purpose (#495)."""
     return "huggingface"
