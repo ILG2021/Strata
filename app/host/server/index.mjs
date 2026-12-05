@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './egress-guard.mjs';   // fork: the packaged host reaches this computer only (first, before anything can connect)
 import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import './system-ca.mjs';        // #3722: the operating system's certificates, before any HTTPS request
 import { createCloudflare } from './cloudflare.mjs';
