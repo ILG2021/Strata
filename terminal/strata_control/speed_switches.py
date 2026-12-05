@@ -131,7 +131,7 @@ def applies(switch: Switch | str, cfg: Mapping[str, Any] | None, gpus: Iterable[
     if sw.only == "qwen-radeon-9000":
         return backend == "hip" and _radeon_9000(gpus)
     if sw.only == "qwen36-cuda":
-        # fork: the q36 engine path (setup writes "arch": "qwen35moe" for Qwen3.6-35B-A3B and its Ornith size), CUDA builds only
+        # fork: the q36 engine path (setup writes "arch": "qwen35moe" for Qwen3.6-35B-A3B), CUDA builds only
         return (cfg or {}).get("arch") == "qwen35moe" and backend == "cuda"
     if sw.only == "tail-skip":
         # the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA builds and on HIP gfx1200/gfx1201 only

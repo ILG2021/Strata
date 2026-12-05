@@ -145,7 +145,7 @@ class Contract(unittest.TestCase):
         self.assertEqual(W.set_switch({"PATH": "/bin"}, sw, False), {"PATH": "/bin", "STRATA_Q36_HOST_WAIT": "1"})
         self.assertEqual(W.set_switch({"STRATA_Q36_HOST_WAIT": "1"}, sw, True), {})
         self.assertIn("q36_flag_handoff", ids(QWEN36, [RTX]))
-        self.assertIn("q36_flag_handoff", ids({**QWEN36, "model_name": "qwen36-ornith-1.5-iq3_s"}, [RTX3060]), "Ornith is a size of the family")
+        self.assertIn("q36_flag_handoff", ids({**QWEN36, "model_name": "qwen36-ud-iq3_s"}, [RTX3060]))
         self.assertNotIn("q36_flag_handoff", ids({**QWEN36, "backend": "hip"}, [R9700]), "the HIP engine keeps the host wait")
         self.assertNotIn("q36_flag_handoff", ids(QWEN, [RTX]), "Flash-Next has its own hand-off")
         self.assertNotIn("q36_flag_handoff", ids(DEEPSEEK, [RTX]))
