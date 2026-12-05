@@ -172,7 +172,7 @@ def file_pin(url: str):
 
 
 # --source / STRATA_SOURCE: auto or huggingface (both: Hugging Face, or the mirror in HF_ENDPOINT).  Fork (privacy: no network beyond GitHub and
-# Hugging Face): no ModelScope, and Automatic measures nothing - every file comes from Hugging Face.
+# Hugging Face): Automatic measures nothing - every file comes from Hugging Face.
 SOURCES = ("auto", "huggingface")
 HF_FILE = re.compile(r"^https?://[^/]+/(?P<repo>[^/]+/[^/]+)/resolve/(?P<rev>[^/]+)/(?P<path>.+)$")
 
@@ -188,7 +188,7 @@ def reachable(url: str, timeout: float = 5.0) -> bool:
 
 
 def model_source() -> str:
-    """Always "huggingface" (the fork has no ModelScope): huggingface.co at the pinned revisions, or the mirror in HF_ENDPOINT chosen on purpose (#495)."""
+    """Always "huggingface": huggingface.co at the pinned revisions, or the mirror in HF_ENDPOINT chosen on purpose (#495)."""
     return "huggingface"
 
 
@@ -3242,7 +3242,7 @@ def _claim_part(part: Path, url: str, etag: str | None = None, mirrors: tuple = 
     names one).  A .part written from another address (the other mirror, another revision) or from another version of
     the file is dropped with its piece list: two sources are not mixed inside one file, even when they should hold the
     same bytes.  A .part from an older setup has no record and is kept as before.
-    `mirrors`: addresses the caller knows to hold the SAME bytes (the Qwen4 files on Hugging Face and on ModelScope: identical by their pinned
+    `mirrors`: addresses the caller knows to hold the SAME bytes (the same file at two addresses: identical by its pinned
     SHA-256, which is checked on the finished file whichever way it came): a .part from one of them is continued from another (a download that
     switched source keeps what it had), and the record is rewritten for the new address."""
     src = part.with_name(part.name + ".src")
@@ -11739,7 +11739,7 @@ def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
 
 def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) -> tuple[list, tuple, float | None]:
     """(urls in the order to try, the addresses that hold the same bytes, the pace under which a download switches) for a Qwen4 GGUF file: the fork
-    downloads from Hugging Face only (no ModelScope, nothing measured), so it is what qwen4_gguf_urls says."""
+    downloads from Hugging Face only (nothing measured), so it is what qwen4_gguf_urls says."""
     return urls, (), None
 
 
@@ -11884,7 +11884,7 @@ MTP_PROBE_SHARD = ("model-00031-of-00033.safetensors", 3_840_087_952)       # on
 
 
 def qwen4_mtp_repos(probe: bool = True) -> list:
-    """The sources of the Qwen4 draft layer's tensors: Hugging Face (or an HF_ENDPOINT mirror chosen on purpose) only - the fork has no ModelScope.  Every
+    """The sources of the Qwen4 draft layer's tensors: Hugging Face (or an HF_ENDPOINT mirror chosen on purpose) only.  Every
     tensor is checked against the pinned SHA-256 (tools/mtp_fetch.py).  `probe` is kept for the callers; nothing is measured."""
     return [f"{hf_endpoint()}/{qwen4_family.MTP_REPO}/resolve/{qwen4_family.HF_REVISION}/"]
 

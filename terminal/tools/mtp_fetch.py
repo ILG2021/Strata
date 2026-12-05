@@ -126,7 +126,7 @@ SHA256 = {
 
 # Qwen/Qwen4-35B-A3B at QWEN4_REVISION: sha256 of every `mtp.*` tensor's bytes (31 tensors, 1,717,249,536 bytes), from two independent
 # fetches of that revision from Hugging Face on a rented box that agreed (DL-SPEED 2026-12-04).  The Qwen4 GGUF build's draft layer is built
-# from these; ModelScope's copy and any HF_ENDPOINT mirror are checked against them too (#7909).
+# from these; any HF_ENDPOINT mirror is checked against them too (#7909).
 SHA256_QWEN4 = {
     "mtp.fc_embedding.weight":
         "70f96a0336b4c0cece6023eeb0a07f769a4d4f58cfb9382ec7e9b540067c3d6d",
@@ -510,9 +510,9 @@ QWEN4_REVISION = "849378c8db0d4537b7c6731738147378729d8920"       # = strata_con
 def pins() -> dict:
     """The pinned SHA256 of every tensor this run reads (name -> hex), {} when it reads something that is not pinned.  Flash-Next: the pinned
     revision (SHA256 above).  Qwen4-35B-A3B (the GGUF build's draft layer, #7909): its pinned revision on Hugging Face (or a mirror of it,
-    HF_ENDPOINT) or ModelScope's copy, which serves the repository's current files - every tensor is checked either way."""
+    HF_ENDPOINT) - every tensor is checked."""
     if "/%s/" % QWEN4_REPO in REPO:
-        if "/resolve/%s/" % QWEN4_REVISION in REPO:      # (fork: Hugging Face or an HF_ENDPOINT mirror of it only; no ModelScope)
+        if "/resolve/%s/" % QWEN4_REVISION in REPO:      # (fork: Hugging Face or an HF_ENDPOINT mirror of it only)
             return SHA256_QWEN4
         return {}
     return SHA256 if REPO == PINNED else {}

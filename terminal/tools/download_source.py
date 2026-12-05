@@ -1,8 +1,8 @@
 """The "Download source" setting (fork: Hugging Face only).
 
-Upstream offers Automatic / Hugging Face / ModelScope for the Qwen4 files both hosts hold, and Automatic measures the two.  The fork keeps no
-network beyond GitHub and Hugging Face (owner's privacy decision), so the setting has two words that both mean Hugging Face (huggingface.co at the
-pinned revisions, or the mirror in HF_ENDPOINT chosen on purpose), nothing is measured, and a "modelscope" an upstream build saved reads as Hugging Face.
+The fork keeps no network beyond GitHub and Hugging Face (owner's privacy decision), so the setting has two words that both mean Hugging Face
+(huggingface.co at the pinned revisions, or the mirror in HF_ENDPOINT chosen on purpose), and nothing is measured.  Any other word (one an upstream
+build saved) is not a choice: it reads as ``auto``, which is Hugging Face too.
 
 Where it is kept: ``download-source.json`` beside the user's settings.json (setup.source_home()) (``{"download_source": "auto"}``); ``setup.py
 --set-source`` writes it.  Order of precedence: ``--source`` / ``STRATA_SOURCE`` of this run, then the saved setting, then ``auto``.
@@ -18,7 +18,7 @@ from pathlib import Path
 CHOICES = ("auto", "huggingface")
 FILE_NAME = "download-source.json"
 KEY = "download_source"
-_ALIASES = {"hf": "huggingface", "ms": "huggingface", "modelscope": "huggingface"}   # (an upstream choice of ModelScope: Hugging Face here)
+_ALIASES = {"hf": "huggingface"}
 
 
 def settings_path(home: "str | os.PathLike[str]") -> Path:

@@ -31,7 +31,7 @@ from strata_control import acquisition
 ROOT = Path(__file__).resolve().parents[2]
 
 #: Modules the start/serve entry points must never load.
-INSTALLER_MODULES = {"setup", "pip", "ensurepip", "venv", "huggingface_hub", "modelscope", "metal.setup_mac",
+INSTALLER_MODULES = {"setup", "pip", "ensurepip", "venv", "huggingface_hub", "metal.setup_mac",
                      "sycl.setup_intel"}
 #: Files that may be loaded on the start/serve side besides the control, cli and serve packages.
 ALLOWED_TOOLS = {"tools.strata_tokenizer", "tools.gguf_reader"}   # read-only: a tokenizer and a GGUF header reader

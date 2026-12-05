@@ -1,6 +1,6 @@
 """Tests for the draft layer's download (DL-SPEED 2026-12-04, #7918 and #7909): the progress line moves while a slow range is still coming, a fetch
 that crawls or stalls says so and ends with the draft layer off (it is optional), the Qwen4 tensors are pinned and checked whichever source they
-come from, and HF_ENDPOINT reaches the Qwen4 files and tensors (fork: no ModelScope).
+come from, and HF_ENDPOINT reaches the Qwen4 files and tensors (fork: Hugging Face only).
 
     python -m unittest tools.test_mtp_fetch_slow
 """
@@ -24,7 +24,6 @@ import setup  # noqa: E402
 from strata_control import qwen4_family  # noqa: E402
 
 HF4 = f"https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/{mtp_fetch.QWEN4_REVISION}/"
-MS4 = "https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B/resolve/master/"
 
 
 class Clock:
@@ -152,7 +151,6 @@ class WatchdogEnds(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("draft layer (MTP) is skipped for now", text)
         self.assertIn("works without it", text)
-        self.assertNotIn("modelscope", text.lower())                               # (fork: no ModelScope to send anyone to)
 
     def test_a_stall_is_said_once_a_minute(self):
         c = Clock()
@@ -244,17 +242,17 @@ class SlowRange(unittest.TestCase):
 
 class Sources(unittest.TestCase):
     def test_the_draft_layer_follows_the_source(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "HF_ENDPOINT", "MODELSCOPE_ENDPOINT")}
+        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "HF_ENDPOINT")}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(setup.qwen4_mtp_repo(), HF4)
-        with mock.patch.dict(os.environ, {**env, "STRATA_SOURCE": "modelscope"}, clear=True):
-            self.assertEqual(setup.qwen4_mtp_repo(), HF4, "fork: an upstream ModelScope choice reads as Hugging Face")
+        with mock.patch.dict(os.environ, {**env, "STRATA_SOURCE": "other-host"}, clear=True):
+            self.assertEqual(setup.qwen4_mtp_repo(), HF4, "fork: any other source word reads as Hugging Face")
         with mock.patch.dict(os.environ, {**env, "HF_ENDPOINT": "https://hf-mirror.example/"}, clear=True):
             self.assertEqual(setup.qwen4_mtp_repo(), f"https://hf-mirror.example/Qwen/Qwen4-35B-A3B/resolve/{qwen4_family.HF_REVISION}/")
 
     def test_the_gguf_files_follow_the_source_too(self):
-        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "HF_ENDPOINT", "MODELSCOPE_ENDPOINT")}
-        with mock.patch.dict(os.environ, {**env, "STRATA_SOURCE": "modelscope"}, clear=True), \
+        env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "HF_ENDPOINT")}
+        with mock.patch.dict(os.environ, {**env, "STRATA_SOURCE": "other-host"}, clear=True), \
                 mock.patch.object(qwen4_family, "sources", lambda: []):
             urls = setup.qwen4_gguf_urls("shard1", "UD-Q4_K_XL")
         self.assertEqual(len(urls), 1, "fork: Hugging Face only")

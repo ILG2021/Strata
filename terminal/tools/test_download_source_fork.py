@@ -1,4 +1,4 @@
-"""Fork: the Download source setting has no ModelScope (privacy: no network beyond GitHub and Hugging Face), and Automatic measures nothing."""
+"""Fork: the Download source setting is Hugging Face only (privacy: no network beyond GitHub and Hugging Face), and Automatic measures nothing."""
 import sys
 import tempfile
 import unittest
@@ -14,20 +14,18 @@ class ForkDownloadSource(unittest.TestCase):
         self.assertFalse(hasattr(D, "measure"), "nothing measures a host")
         self.assertFalse(hasattr(D, "choose"))
 
-    def test_a_modelscope_choice_reads_as_hugging_face(self):
-        self.assertEqual(D.effective("modelscope", None), ("huggingface", "this run's --source"))
-        self.assertEqual(D.effective("ms", None)[0], "huggingface")
+    def test_any_other_host_word_is_not_a_choice(self):
+        self.assertEqual(D.effective("other-host", None), ("auto", "the default"))
+        self.assertEqual(D.effective("hf", None)[0], "huggingface")
         with tempfile.TemporaryDirectory() as d:
-            (Path(d) / D.FILE_NAME).write_text('{"download_source": "modelscope"}', encoding="utf-8")
-            self.assertEqual(D.saved(d), "huggingface", "what an upstream build saved")
-            self.assertEqual(D.effective(None, d), ("huggingface", "the Download source setting"))
+            (Path(d) / D.FILE_NAME).write_text('{"download_source": "other-host"}', encoding="utf-8")
+            self.assertIsNone(D.saved(d), "what an upstream build saved is ignored")
+            self.assertEqual(D.effective(None, d), ("auto", "the default"))
 
     def test_save_and_default(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(D.effective(None, d), ("auto", "the default"))
             D.save(d, "huggingface")
-            self.assertEqual(D.saved(d), "huggingface")
-            D.save(d, "modelscope")                          # an old word is kept as what it means here
             self.assertEqual(D.saved(d), "huggingface")
             with self.assertRaises(ValueError):
                 D.save(d, "elsewhere")
