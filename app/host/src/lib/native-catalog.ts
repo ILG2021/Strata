@@ -42,7 +42,7 @@ export const INKLING_FAMILY='inkling-2-mini';
 /** Fork: model families kept out of the model menus (first-run setup, the Models screen) until their engines are steady and
  * fast on the fork's cards (2026-11-27).  Installed ones still get their names and can be deleted (those screens use
  * nativeCatalogModels).  Empty the set to offer them again. */
-export const HIDDEN_FAMILIES = new Set<string>([HY4_FAMILY, INKLING_FAMILY, ORNITH_FAMILY]);   // (Ornith: removed by the owner 2026-12-05)
+export const HIDDEN_FAMILIES = new Set<string>([HY4_FAMILY, INKLING_FAMILY, ORNITH_FAMILY, 'ling-3.2-air']);   // (Ornith and Ling-3.2-Air: not supported, owner 2026-12-05)
 /** nativeCatalogModels without HIDDEN_FAMILIES: what the model menus offer. */
 export const visibleCatalogModels = (families: NativeFamily[], installed?: readonly CustomRow[] | null): CatalogModel[] =>
   nativeCatalogModels(families, installed).filter(group => !HIDDEN_FAMILIES.has(group.family));

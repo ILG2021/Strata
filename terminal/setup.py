@@ -11064,6 +11064,8 @@ def ling32_offered(a=None) -> bool:
     """Is Ling-3.2-Air in the menu: a download source is configured (ling32_family.sources: STRATA_LING32_SOURCE, the config key, the shipped list, empty), or its files are already
     in the model folder.  The model is not published: with no source and no file there is nothing to offer (the owner decides the hosting at release)."""
     try:
+        if ling32_family.fork_off():                     # fork: Ling is not supported
+            return False
         if ling32_family.released() or ling32_family.sources():
             return True
         return bool(a is not None and ling32_family.local_files(ling32_folder(a)))
@@ -14347,6 +14349,8 @@ def main() -> int:
             a.gguf_dir = str(_OWN_FIRST.parent)
     if getattr(a, "gguf_dir", None):                   # the person's own files: their finish marks go to Strata's marks/, never beside them
         own_files_in(a.gguf_dir)
+    if ling32_family.fork_off() and (a.family in LING32_FAMILIES or (not a.family and a.model and a.model in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY]))):
+        fail("Ling-3.2-Air is not supported in this build", "choose another model")
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)
         say("  " + retired.NOT_OFFERED)
         return 2

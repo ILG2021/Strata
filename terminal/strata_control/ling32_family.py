@@ -18,6 +18,15 @@ from pathlib import Path
 from strata_control import ling32_fit
 
 FAMILY = "ling-3.2-air"
+#: Fork (2026-12-05, owner: "Ling 不需要支持"): Ling-3.2-Air is not offered (no model list entry, setup refuses it; its
+#: engine is not built into the fork's release).  STRATA_LING32_SHOW=1 still shows it, for upstream's tests only.
+FORK_SUPPORTED = False
+
+
+def fork_off(env=None) -> bool:
+    """Fork: is Ling switched off on this build (FORK_SUPPORTED False and no STRATA_LING32_SHOW=1)?"""
+    env = os.environ if env is None else env
+    return not FORK_SUPPORTED and env.get("STRATA_LING32_SHOW") != "1"
 TAG = "ling-3.2-air-"                 # run config file: strata-ling-3.2-air-sq-96.json (the usual strata-<tag><model>.json)
 ARCH = "ling32"                       # the run config's "arch"; serve and Control decide the engine kind by it
 SHAPE = "ling32"                      # the engine component is shape `ling32`: component:strata-ling32 (strata_control/shape_engine.py)

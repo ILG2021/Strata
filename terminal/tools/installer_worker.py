@@ -655,6 +655,8 @@ class Strata:
         already in the data folder's models folder (or STRATA_LING32_SHOW=1, for the tests)."""
         try:
             from strata_control import ling32_family
+            if ling32_family.fork_off():                # fork: Ling is not supported
+                return False
             if os.environ.get("STRATA_LING32_SHOW") == "1" or ling32_family.released() or ling32_family.sources():
                 return True
             return bool(ling32_family.local_files(self.data_dir() / "models" / ling32_family.FAMILY))

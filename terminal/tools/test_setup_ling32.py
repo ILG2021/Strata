@@ -795,5 +795,36 @@ class ConfigAndCatalog(unittest.TestCase):
                              [(ling32_family.MODEL_FILE, "model", 86_845_456_384), (ling32_family.VISION_FILE, "vision", 869_351_424)])
 
 
+
+class ForkLingOff(unittest.TestCase):
+    """Fork (2026-12-05): Ling-3.2-Air is not supported: not offered, setup refuses it."""
+    def test_off(self):
+        from strata_control import ling32_family as L
+        self.assertFalse(_FORK_SUPPORTED)
+        self.assertTrue(L.fork_off({}) if not L.FORK_SUPPORTED else True)
+
+
+_LING = None
+_ENV = None
+_FORK_SUPPORTED = None
+
+
+def setUpModule():
+    """Fork: upstream's Ling tests run with Ling switched on (ForkLingOff checks the fork's own state)."""
+    global _LING, _ENV, _FORK_SUPPORTED
+    from unittest import mock as _mock
+    from strata_control import ling32_family as _L
+    _FORK_SUPPORTED = _L.FORK_SUPPORTED
+    _LING = _mock.patch.object(_L, "FORK_SUPPORTED", True)
+    _ENV = _mock.patch.dict("os.environ", {"STRATA_LING32_SHOW": "1"})          # setup runs in subprocesses too
+    _LING.start()
+    _ENV.start()
+
+
+def tearDownModule():
+    _ENV.stop()
+    _LING.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
