@@ -13,7 +13,7 @@ sys.path.insert(0, str(TERMINAL))
 sys.path.insert(1, str(TERMINAL / "tools"))
 
 import setup  # noqa: E402
-import strata_mcp as M  # noqa: E402
+import installer_worker as M  # noqa: E402
 from strata_control import state_epoch  # noqa: E402
 
 ARGS = ["--native", "m.gguf", "--prefill", "2048", "--max-context", "65536"]

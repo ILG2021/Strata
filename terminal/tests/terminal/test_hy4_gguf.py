@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tools"))
 
 import setup  # noqa: E402
-import strata_mcp as M  # noqa: E402
+import installer_worker as M  # noqa: E402
 from strata_control import hy4_flash, hy4_gguf  # noqa: E402
 
 NV = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 32.0, "usable": True, "vendor": "nvidia"}

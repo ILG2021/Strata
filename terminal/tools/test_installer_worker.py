@@ -1366,5 +1366,27 @@ class LocalFilesOnDiskTest(unittest.TestCase):
                 self.assertEqual(sq20_full.get("remaining_download_gb"), 0.0)
 
 
+
+_LING = None
+_ENV = None
+
+
+def setUpModule():
+    """Fork: upstream's catalog tests list Ling-3.2-Air; the fork switches it off (strata_control/ling32_family.FORK_SUPPORTED,
+    checked by tools/test_setup_ling32.py ForkLingOff), so these run with it on."""
+    global _LING, _ENV
+    from unittest import mock as _mock
+    from strata_control import ling32_family as _L
+    _LING = _mock.patch.object(_L, "FORK_SUPPORTED", True)
+    _ENV = _mock.patch.dict("os.environ", {"STRATA_LING32_SHOW": "1"})
+    _LING.start()
+    _ENV.start()
+
+
+def tearDownModule():
+    _ENV.stop()
+    _LING.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

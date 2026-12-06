@@ -350,7 +350,7 @@ class InklingGgufImportTests(unittest.TestCase):
 
     def test_strata_mcp_install_plan_accepts_inkling_gguf_file(self):
         sys.path.insert(0, str(ROOT / "tools"))
-        import strata_mcp
+        import installer_worker as strata_mcp
 
         folder = self.root / "mcp-ink"
         folder.mkdir()

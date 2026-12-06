@@ -81,7 +81,7 @@ class TestInklingUnslothDirectCatalog(unittest.TestCase):
 
     def test_mcp_catalog_and_tui_rows_expose_strata_and_unsloth_gguf(self):
         sys.path.insert(0, str(TERMINAL / "tools"))
-        import strata_mcp
+        import installer_worker as strata_mcp
         from strata_cli.launch.catalog import Catalog
 
         with tempfile.TemporaryDirectory() as tmp:

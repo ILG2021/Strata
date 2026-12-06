@@ -191,7 +191,7 @@ class Order(unittest.TestCase):
         self.assertEqual(F.files_of("UD-Q4_K_XL", True, dspark=True), [F.UNSLOTH_OFFERED_FILE, F.VISION_FILE])      # the old switch is ignored: no DSpark file
 
     def _strata(self, installed=()):
-        from tools import installer_worker as strata_mcp as M
+        from tools import installer_worker as M
         s = M.Strata(ROOT)
         s.configs = lambda: [Path(f"strata-{t}.json") for t in installed]
         return s

@@ -175,7 +175,7 @@ class Cli(unittest.TestCase):
 class Tool(unittest.TestCase):
 
     def test_the_mcp_tool_is_listed_and_plans_first(self):
-        import strata_mcp as M
+        import installer_worker as M
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             path, cfg = make_install(root)

@@ -205,7 +205,7 @@ class WindowsHardwareRead(unittest.TestCase):
         self.assertIsNone(M._hardware_video_rows())
 
     def test_outside_a_read_the_old_readers_run_their_own_command(self):
-        import strata_mcp as M
+        import installer_worker as M
         with mock.patch.object(M, "run_quiet", return_value="{PNP}|1920\n") as rq:
             self.assertEqual(M.windows_desktop_adapters(), ["{PNP}"])
         self.assertEqual(rq.call_count, 1)

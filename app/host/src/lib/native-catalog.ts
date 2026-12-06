@@ -43,9 +43,13 @@ export const INKLING_FAMILY='inkling-2-mini';
  * fast on the fork's cards (2026-11-27).  Installed ones still get their names and can be deleted (those screens use
  * nativeCatalogModels).  Empty the set to offer them again. */
 export const HIDDEN_FAMILIES = new Set<string>([HY4_FAMILY, INKLING_FAMILY, ORNITH_FAMILY, 'ling-3.2-air']);   // (Ornith and Ling-3.2-Air: not supported, owner 2026-12-05)
-/** nativeCatalogModels without HIDDEN_FAMILIES: what the model menus offer. */
+/** Fork (2026-12-06, owner): the only display groups the model menus offer - Qwen3.6-35B-A3B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (its
+ * editions included). Any family a later upstream adds stays out of the menus until it is named here; an installed one keeps its name and
+ * can be deleted (those screens use nativeCatalogModels). */
+export const SHOWN_FAMILIES = new Set<string>(['qwen3.6', QWEN4_FAMILY, 'qwen3.8']);
+/** nativeCatalogModels limited to SHOWN_FAMILIES (and never a HIDDEN_FAMILIES one): what the model menus offer. */
 export const visibleCatalogModels = (families: NativeFamily[], installed?: readonly CustomRow[] | null): CatalogModel[] =>
-  nativeCatalogModels(families, installed).filter(group => !HIDDEN_FAMILIES.has(group.family));
+  nativeCatalogModels(families, installed).filter(group => SHOWN_FAMILIES.has(group.family) && !HIDDEN_FAMILIES.has(group.family));
 /** inclusionAI Ling-3.2-Air (setup.py LING32_FAMILIES, its own shape engine strata-ling32): one build, SQ-96. */
 export const LING_FAMILY='ling-3.2-air';
 /** The groups that run on their own native `.strata` program (host: server/native-strata.mjs): Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B. */

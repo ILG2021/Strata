@@ -35,7 +35,8 @@ export function GuidedSetup() {
        so fell back to the first size in the list (Q2_0, a 66 GB download) while an installed model sat beside it. */
     const [chosenFamily, setFamily] = useState(saved?.family ?? ''), [chosenSize, setSize] = useState(saved?.size ?? '');
     const start = startingChoice(families, (native?.installed?.models ?? []).filter(m => m.ready).map(m => m.model), native?.catalog?.recommendation);
-    const family = chosenFamily || start?.family || native?.catalog?.recommendation?.family || families[0]?.family || '';
+    const recFamily = native?.catalog?.recommendation?.family;   // fork: only a family the menu shows (a hidden one's recommendation falls through)
+    const family = chosenFamily || start?.family || (recFamily && families.some(f => f.family === recFamily) ? recFamily : '') || families[0]?.family || '';
     const size = chosenSize || start?.size || '';
     /* 128K for every configuration unless the person picks another, on every card. The warning for a card
        it leaves little room on is under the chooser; nothing is lowered. */

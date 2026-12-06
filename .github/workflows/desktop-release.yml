@@ -125,8 +125,10 @@ jobs:
         env:
           BUILD_JOBS: '3'
           OUT: ${{ runner.temp }}\engine-out
-          # the Inkling engine (built from the same tree in the next step) reads its own arch list: plain numbers, so sm_120 gets sm_120a FP4 code
-          STRATA_CMAKE_EXTRA: -DSTRATA_INK_CUDA_ARCHS=${{ env.ARCHS }}
+          # the Inkling engine (built from the same tree in the next step) reads its own arch list: plain numbers, so sm_120 gets sm_120a FP4 code.
+          # Fork (2026-12-06, owner: the app offers Qwen3.6 and Qwen4 only): no Hy4-Flash GGUF engine inside strata.exe (build_cuda_windows.py
+          # turns it on; the later -D wins). Qwen3.6's engine (src/qwen35) is part of strata.exe, so the Strata engine itself stays.
+          STRATA_CMAKE_EXTRA: -DSTRATA_INK_CUDA_ARCHS=${{ env.ARCHS }} -DSTRATA_BUILD_HY4_FLASH=OFF
         run: |
           python tools/packaging/build_cuda_windows.py cuda13
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -145,6 +147,7 @@ jobs:
         env:
           BUILD_JOBS: '3'
           SHAPE: q4_lite
+          STRATA_CMAKE_EXTRA: -DSTRATA_BUILD_HY4_FLASH=OFF
           BUILD: build-win-q4lite-cuda13
           BUILD_VISION_DIR: build-vision-q4lite-win
           OUT: ${{ runner.temp }}\q4lite-out

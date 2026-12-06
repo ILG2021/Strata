@@ -230,7 +230,7 @@ class CatalogRow(unittest.TestCase):
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"parallel": True})                 # an engine that takes the flag (the released ones do not)
     def test_the_row_fields(self):
         sys.path.insert(0, str(TERMINAL / "tools"))
-        import strata_mcp as M
+        import installer_worker as M
         cards = [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}]
         s = M.Strata(TERMINAL)
         row = s.qwen4_fit_row("Compact", 32.0, cards)
