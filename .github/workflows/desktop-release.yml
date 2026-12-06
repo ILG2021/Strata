@@ -34,6 +34,7 @@ env:
   CUDA_DIR: 'C:\cuda'
   ARCHS: '75;86;89;120'
   BUNDLE_INKLING: 'false'   # Inkling-2-Mini's engine: not built or bundled for now (see its step)
+  BUNDLE_QWEN4: 'true'      # Qwen4-35B-A3B's engine (shape q4_lite): built and bundled (see its step)
 
 jobs:
   windows-nvidia:
@@ -133,6 +134,29 @@ jobs:
           if (-not $pkg) { throw 'The engine build made no package folder.' }
           Copy-Item $pkg.FullName (Join-Path 'app/desktop/src-tauri/resources/engine-bundle' $pkg.Name) -Recurse
           Write-Host "bundled engine: $($pkg.Name)"
+
+      # Fork: Qwen4-35B-A3B's own engine, the shape q4_lite (component strata-q4-lite): `strata` built for the q4_lite geometry runs the Unsloth
+      # GGUF builds, strata-q4-lite the .strata files. Upstream fetches it through its signed feed when the model is chosen; the fork has no feed,
+      # so it ships in the installer under engine-bundle/shapes/q4_lite and the app installs it on first start (app/host/server/bundled-engine.mjs),
+      # where Control's shape_engine finds it without a feed. Its own build and picture-reader folders: the Strata engine's stay as they are.
+      - name: Qwen4 engine (shape q4_lite, CUDA 13)
+        if: env.BUNDLE_QWEN4 == 'true'
+        shell: pwsh
+        env:
+          BUILD_JOBS: '3'
+          SHAPE: q4_lite
+          BUILD: build-win-q4lite-cuda13
+          BUILD_VISION_DIR: build-vision-q4lite-win
+          OUT: ${{ runner.temp }}\q4lite-out
+        run: |
+          python tools/packaging/build_cuda_windows.py cuda13
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $pkg = Get-ChildItem $env:OUT -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'engine-component.json') } | Select-Object -First 1
+          if (-not $pkg) { throw 'The Qwen4 engine build made no package folder.' }
+          $dest = 'app/desktop/src-tauri/resources/engine-bundle/shapes/q4_lite'
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          Copy-Item $pkg.FullName (Join-Path $dest $pkg.Name) -Recurse
+          Write-Host "bundled Qwen4 engine: $($pkg.Name)"
 
       # strata-inkling: Inkling-2-Mini's own engine program (engine/src/inkling2, component strata-inkling). Built in the engine's build tree,
       # packaged as the shape engine inkling2 (package_engine.py --shape: the CUDA DLLs it imports are copied in, and the OpenMP runtime
