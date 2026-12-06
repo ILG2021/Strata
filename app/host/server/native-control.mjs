@@ -777,31 +777,39 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(Array.isArray(config.args_written))next.args_written=swap(config.args_written);
   if(config.vision&&config.vision.model===from)next.vision={...config.vision,model:to};
   return next;}
+ /* fork (2026-12-06): every NVIDIA card this PC runs on is compute capability 8.0 or newer (RTX 30 and later), so the engine's fused kernels take Unsloth's
+    IQ3_S / IQ4_XS downs as they are (moe_fused_iq.cu, STRATA_PF_FUSED_IQD): only what they still cannot read (a Q4_K down) is converted. An RTX 20 card (7.5) or
+    an unknown one keeps every conversion. The mode is part of the run config's mark, so a file checked for other cards is checked again. */
+ function computeCap(a){let t=String(a??'').trim().toLowerCase();if(t.startsWith('sm_'))t=t.slice(3);const [maj,min]=t.split('.');const M=Number(maj);if(!t||!Number.isFinite(M))return 0;
+  return min===undefined?M:M*10+(Number.isFinite(Number(min))?Number(min):0);}
+ function fusedIqDowns(){const gpus=(snapshot.hardware?.gpus??[]).filter(g=>g.usable!==false&&(!g.vendor||String(g.vendor).toLowerCase()==='nvidia'));
+  return gpus.length>0&&gpus.every(g=>computeCap(g.arch)>=80);}
  async function ensureFastFormats(job,args,configFile,config){
   const keep={config};
   if(!packaged||String(config.arch||'').toLowerCase()!=='qwen35moe'||typeof control.fastRequantCheck!=='function')return keep;
   if(['0','off','no'].includes(String(process.env.STRATA_FAST_REQUANT??'').toLowerCase()))return keep;
   const argv=Array.isArray(config.args)?config.args:[];const at=argv.indexOf('--native');const src=at>=0?argv[at+1]:null;
-  if(!src||!/\.gguf$/i.test(src)||!existsSync(src)||(config.fast_checked===src&&config.fast_checked_v===FAST_CHECK_V))return keep;
+  const iq=fusedIqDowns(),mode=iq?'fused-iq':'all';   // (fork: the tool's --fused-iq-downs, and the mark's mode)
+  if(!src||!/\.gguf$/i.test(src)||!existsSync(src)||(config.fast_checked===src&&config.fast_checked_v===FAST_CHECK_V&&(config.fast_checked_mode??'all')===mode))return keep;
   job.summary=FAST_WORDS.check;job.details=undefined;emit();
-  let checked;try{checked=await control.fastRequantCheck(src);}catch(error){append(args.model,`Model file check: ${error?.message??error}`);return keep;}
+  let checked;try{checked=await control.fastRequantCheck(src,{fusedIqDowns:iq});}catch(error){append(args.model,`Model file check: ${error?.message??error}`);return keep;}
   if(job.state!=='running')return keep;
   if(checked?.code!==1){
-   if(checked?.code===0){const next={...config,fast_checked:src,fast_checked_v:FAST_CHECK_V};try{writeModelConfig(configFile,next);return {config:next};}catch{return keep;}}
+   if(checked?.code===0){const next={...config,fast_checked:src,fast_checked_v:FAST_CHECK_V,fast_checked_mode:mode};try{writeModelConfig(configFile,next);return {config:next};}catch{return keep;}}
    return keep;}
   const out=fastTarget(src);
   if(existsSync(out)){   // an earlier load wrote it: checked again, then used
-   try{const again=await control.fastRequantCheck(out);if(again?.code===0){const next=withModelFile(config,src,out);writeModelConfig(configFile,next);append(args.model,`Model file: using ${basename(out)} (the fast prompt formats)`);dropCompact(args.model,src);return {config:next};}}catch{/* convert again below */}
+   try{const again=await control.fastRequantCheck(out,{fusedIqDowns:iq});if(again?.code===0){const next={...withModelFile(config,src,out),fast_checked_mode:mode};writeModelConfig(configFile,next);append(args.model,`Model file: using ${basename(out)} (the fast prompt formats)`);dropCompact(args.model,src);return {config:next};}}catch{/* convert again below */}
   }
   let size=0;try{size=statSync(src).size;}catch{return keep;}
   const room=diskSpace(dirname(src));
   if(room&&room.free<size*1.1+(1<<30)){append(args.model,`Model file: not optimized for faster prompts: ${Math.ceil(size*1.1/1e9)} GB of free space is needed beside it, ${Math.floor(room.free/1e9)} GB is free`);return keep;}
   job.abort=new AbortController();job.summary=FAST_WORDS.convert;job.details=undefined;emit();
   try{
-   const got=await control.fastRequant(src,out,{signal:job.abort.signal,onEvent:event=>{if(job.state!=='running'||typeof event?.progress!=='number')return;
+   const got=await control.fastRequant(src,out,{fusedIqDowns:iq,signal:job.abort.signal,onEvent:event=>{if(job.state!=='running'||typeof event?.progress!=='number')return;
     job.summary=`${FAST_WORDS.convert} ${Math.min(99,Math.floor(event.progress*100))}%`;emit();}});
    if(job.state!=='running')return keep;
-   const next=withModelFile(config,src,out);writeModelConfig(configFile,next);
+   const next={...withModelFile(config,src,out),fast_checked_mode:mode};writeModelConfig(configFile,next);
    append(args.model,`Model file: ${got.converted} expert tensors converted for the fast prompt kernels in ${got.seconds} s (${basename(out)})`+(got.slow?.length?`; layers still on the slow kernels: ${got.slow.join(', ')}`:''));
    dropCompact(args.model,src);
    job.summary=FAST_WORDS.loading;job.details=undefined;emit();

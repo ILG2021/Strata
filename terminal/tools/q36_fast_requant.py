@@ -57,6 +57,11 @@ I8_D = {20, 42, 6, 8, 7, 13, 14}
 # what a down that has no route becomes (only value-keeping conversions)
 IQ3_S, Q5_0 = 21, 6
 DOWN_TO = {IQ4_XS: IQ4_NL, Q4_K: Q5_K, IQ3_S: Q5_0}
+# fork (2026-12-06): the engine's fused tensor-core kernels take an IQ3_S / IQ3_XXS / IQ4_XS DOWN behind an i-quant gate/up on sm_80+ cards
+# (engine/src/prefill/moe_fused_iq.cu, kIqDownGeo / STRATA_PF_FUSED_IQD: n_ff a multiple of 256).  With --fused-iq-downs (the app passes it when every card
+# is compute capability 8.0 or newer) such a layer already has a fast route: nothing is converted for it.  A Q4_K down still is (no such instance there).
+FUSED_GU = {16, 17, 22, 18, 21, 23}                 # IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS (gu_covered)
+FUSED_IQ_D = {21, 18, 23}                          # IQ3_S, IQ3_XXS, IQ4_XS (is_iq_down)
 HEAVY = {(IQ3_S, Q5_0)}                            # every value decoded through the grid: run in worker processes
 F32 = 0
 # the tensors q36_engine.cu loads through upload_f32 (by name, without the blk.N. prefix), and the formats that function widens
@@ -205,13 +210,15 @@ def _qwen36(g: GGUFFile) -> int:
     return int(g.metadata["qwen35moe.block_count"])
 
 
-def _route_ok(gu: int, d: int, n_ff: int) -> bool:
+def _route_ok(gu: int, d: int, n_ff: int, fused_iq_downs: bool = False) -> bool:
     """The int8 expert kernels take this pair (native_expert_i8_supported's type tests; Q5_K / Q6_K downs need whole 256-value
-    super-blocks along n_ff)."""
+    super-blocks along n_ff); with `fused_iq_downs`, also the fused kernels' i-quant downs (FUSED_IQ_D behind FUSED_GU)."""
+    if fused_iq_downs and gu in FUSED_GU and d in FUSED_IQ_D and n_ff % 256 == 0:
+        return True
     return gu in I8_GU and d in I8_D and (d not in (Q5_K, Q6_K) or n_ff % 256 == 0)
 
 
-def plan(g: GGUFFile) -> dict:
+def plan(g: GGUFFile, fused_iq_downs: bool = False) -> dict:
     """{'convert': {tensor name: new type}, 'slow': [layers still without a fast route after the conversion], 'layers': n}."""
     _qwen36(g)
     roles: dict[int, dict[str, object]] = {}
@@ -229,7 +236,7 @@ def plan(g: GGUFFile) -> dict:
             continue
         n_ff = int(down.shape[0])                       # down [n_ff, n_embd, n_expert]
         gu = gate.type_id if gate.type_id == up.type_id else -1
-        if _route_ok(gu, down.type_id, n_ff):
+        if _route_ok(gu, down.type_id, n_ff, fused_iq_downs):
             continue
         new_d = DOWN_TO.get(down.type_id)
         if new_d is not None and _route_ok(gu, new_d, n_ff):
@@ -320,11 +327,11 @@ def _convert_tensor(src, offset: int, src_type: int, dst_type: int, nbytes: int,
     return written
 
 
-def run(src_path: pathlib.Path, out_path: pathlib.Path, progress=None) -> dict:
+def run(src_path: pathlib.Path, out_path: pathlib.Path, progress=None, fused_iq_downs: bool = False) -> dict:
     """Write the converted file.  Returns {'converted': n, 'slow': [...], 'bytes': size, 'seconds': s}; nothing is written
     when there is nothing to convert ('converted': 0).  `progress(done_bytes, total_bytes)` is called as the copy goes."""
     g = GGUFFile(src_path)                              # the output may be this file: .part is checked before it replaces it
-    p = plan(g)
+    p = plan(g, fused_iq_downs)
     if not p["convert"]:
         return {"converted": 0, "slow": p["slow"], "bytes": 0, "seconds": 0.0}
     head, spans, _kv_end = _kv_spans(src_path)
@@ -458,10 +465,10 @@ def verify(src_path: pathlib.Path, out_path: pathlib.Path, convert: dict, sample
             # (Q4_K -> Q5_K is a byte copy into the new layout: q36_mtp_requant's tests hold it exact)
 
 
-def check(path: pathlib.Path) -> tuple[int, dict]:
+def check(path: pathlib.Path, fused_iq_downs: bool = False) -> tuple[int, dict]:
     """0: nothing to convert, 1: would convert, 2: not a Qwen3.6 file (or unreadable)."""
     try:
-        p = plan(GGUFFile(path))
+        p = plan(GGUFFile(path), fused_iq_downs)
     except (ValueError, KeyError, OSError, struct.error) as e:
         return 2, {"error": str(e)}
     return (1 if p["convert"] else 0), {"convert": len(p["convert"]), "slow": p["slow"], "layers": p["layers"]}
@@ -473,9 +480,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("out", type=pathlib.Path, nargs="?")
     ap.add_argument("--check", action="store_true", help="only say whether the file would be converted")
     ap.add_argument("--json", action="store_true", help="one JSON line of the result (and progress lines) on stdout")
+    ap.add_argument("--fused-iq-downs", action="store_true", help="the engine's fused kernels take IQ3_S / IQ3_XXS / IQ4_XS downs (every card sm_80+)")
     a = ap.parse_args(argv)
     if a.check or a.out is None:
-        code, info = check(a.src)
+        code, info = check(a.src, a.fused_iq_downs)
         print(json.dumps({"code": code, **info}) if a.json else
               {0: "nothing to convert", 1: f"would convert {info.get('convert')} tensors", 2: info.get("error")}[code])
         return code
@@ -488,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"progress": round(done / total, 4)}), flush=True)
 
     try:
-        r = run(a.src, a.out, progress)
+        r = run(a.src, a.out, progress, a.fused_iq_downs)
     except (ValueError, OSError) as e:
         print(json.dumps({"error": str(e)}) if a.json else f"error: {e}", file=sys.stdout if a.json else sys.stderr)
         return 2

@@ -133,6 +133,12 @@ constexpr bool kKqDownGeo = D_ROWS_K % 256 == 0;
 #else
 constexpr bool kKqDownGeo = false;
 #endif
+// Fork (StrataFork): the i-quant DOWNS IQ3_S / IQ3_XXS / IQ4_XS on the fused kernels (STRATA_PF_FUSED_IQD, on by default; =0 off).  Unsloth's low-bit
+// Qwen3.6 (UD-IQ3_S: IQ3_S / IQ4_XS downs) and Qwen4 (UD-IQ3_XXS: IQ3_S / IQ4_XS downs in 32 of 40 layers) store them so; without these instances
+// those layers took the FP16 path (Qwen4) or sent the whole prompt to the grouped kernels (the Qwen3.6 engine).  The formats' decode is the gate/up
+// one (the same native_kernel body); a down row walks its 256-value blocks (GU256), so n_ff must be a multiple of 256: Qwen3.6 and q4_lite (512),
+// not Flash-Next (640), where every line this guards is discarded at compile time.  Unlike kKqDownGeo it is true in the Qwen3.6 copy too.
+constexpr bool kIqDownGeo = D_ROWS_K % 256 == 0;
 constexpr bool kKqDownDefault = false;   // STRATA_PF_FUSED_KQD unset, any card: off; compute capability 12.0, 8.9 and 8.6 (measured, phaseA-tests/notes-q4-bw.md) take it on top of this (dev_info)
 // the weight rows of a product: gate/up 2 n_ff (1280), down n_embd (2560)
 constexpr int GU_ROWS_N = kMoeGuRows, D_ROWS_N = kMoeEmbd;
@@ -166,6 +172,8 @@ constexpr int T_IQ2_XXS = (int) strata::quant::Type::IQ2_XXS, T_IQ2_XS = (int) s
               // doubled (kvalues_fp4: 0, 1, 2, 3, 4, 6, 8, 12 with signs), one scale d_ue4m3 / 2 per 16 values (the per-16 path); the per-expert weight_scale_2
               // values (s_gate, s_up, s_down: the blob's 16-byte tail) go on the FP32 products in the epilogues
               T_NVFP4 = (int) strata::quant::Type::NVFP4;
+// fork: the i-quant downs of kIqDownGeo (above)
+__host__ __device__ constexpr bool is_iq_down(int t) { return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ4_XS; }
 // Turing (sm_75, STRATA_PF_FUSED_SM75): the i-quant gate/up formats and the IQ4_NL down that have a set-up instance of native_kernel there, one bit each (DevInfo::t75_set; a down's bits are
 // 8 up).  The kernels are the same source as sm_80+'s (the Turing MMAs are m8n8k16, mma32 / mma16 below); the block gets 64 KB of shared memory there, so a format is set up only if its
 // instance fits (setup_ww), and its 64-row (WW 4) instance only if that fits too (t75_w4).  kT75Formats is the list of formats taken on Turing (a commit adds one format at a time).
@@ -221,6 +229,8 @@ __host__ __device__ constexpr bool sw_on(int t, bool gu) {
               : (t == T_IQ4_NL || t == T_Q8_0 || t == T_Q5_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0));
 #endif
 }
+// fork: the i-quant downs (is_iq_down) run unstaged: sw_gu256 / sw_spb know them only as gate/up formats, so staging one as a down would need those too
+static_assert(!sw_on(T_IQ3_S, false) && !sw_on(T_IQ3_XXS, false) && !sw_on(T_IQ4_XS, false), "an i-quant down is not a staged format (extend sw_gu256 first)");
 __host__ __device__ constexpr bool sw_inst(int t, bool gu, int ww, int nt, bool f16) { return sw_on(t, gu) && ww == 2 && nt == THREADS && !f16; }
 // the 32-value-block formats (two blocks a 64-value stage), gate/up (Q8_0) or down
 __host__ __device__ constexpr bool sw_b32(int t) { return t == T_IQ4_NL || t == T_Q5_0 || t == T_Q8_0; }
@@ -1025,7 +1035,8 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
         // gate/up in Q2_0 (64-value blocks): a block per stage, as the down rows read theirs; in Q8_0 (32-value blocks, CUDA
         // STRATA_PF_FUSED_Q8GU=1): two blocks a stage, as the Q8_0 down rows read theirs
-        constexpr bool GU256 = (GU || ((WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
+        // (fork: an IQ3_S / IQ3_XXS / IQ4_XS down walks its 256-value blocks the same way: kIqDownGeo)
+        constexpr bool GU256 = (GU || ((WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || is_iq_down(WT)) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
         constexpr bool B128 = is_tq(WT);   // (CUDA, STRATA_PF_FUSED_TQ=1) 128-value blocks, gate/up and down: a block per two stages, sub-blocks 0-3
         auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
             if (B128) return wrow + (s >> 1) * BS;
@@ -2717,6 +2728,8 @@ struct DevInfo {
 #if !defined(__HIPCC__)
     bool q50 = false;   // sm_80+ with STRATA_PF_FUSED_Q50=1: the Q5_0 down kernels are set up (opt-in, phase 4 step 1)
     int occ_q50 = 1;    // their blocks per multiprocessor (kept apart, so the other formats' grids do not change)
+    bool iqd = false;   // fork: sm_80+, the i-quant down kernels (IQ3_S / IQ3_XXS / IQ4_XS, kIqDownGeo) are set up (STRATA_PF_FUSED_IQD not 0)
+    int occ_iqd = 1;    // their blocks per multiprocessor (kept apart)
     bool kq = false;    // the K-quant kernels (Q4_K / Q5_K gate/up, Q5_1 / Q8_0 down) are set up: by default on the cards of fused_tile::kq_takes, STRATA_PF_FUSED_KQ=1 on any sm_80+ card, =0 off
     int occ_kq = 1;     // their blocks per multiprocessor (their own, as occ_q50)
     bool kq8 = false;   // with kq: the Q8_0 down kernels are set up too (A2; UD-Q4_K_XL's five Q8_0-down layers)
@@ -2763,6 +2776,12 @@ int host_astages() {
 }
 // STRATA_PF_FUSED_Q50 on CUDA: "1" sets the Q5_0 down kernels up (dev_info) and lets native_supported take the Q5_0-down layers on
 // any sm_80+ card; anything else (unset, "0") keeps those layers on the dequantize + FP16 GEMM path (the default)
+// fork: STRATA_PF_FUSED_IQD on CUDA - unset or anything but "0": the i-quant down kernels are set up (dev_info) and native_supported takes an
+// IQ3_S / IQ3_XXS / IQ4_XS down behind any covered gate/up on sm_80+ (kIqDownGeo only); "0" keeps those layers where they were (FP16 path / grouped)
+bool iqd_cuda_requested() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_IQD"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
 bool q50_cuda_requested() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q50"); return v != nullptr && v[0] == '1'; }();
     return on;
@@ -3011,6 +3030,13 @@ const DevInfo& dev_info() {
     // FP32 scales and sums).  Their occupancy is their own (occ_q50), so the other formats' launches do not change; a failed
     // setup leaves those layers on the FP16 path.
     if (int o3 = 1 << 20; d.ok && q50_cuda_requested() && setup_one<T_Q5_0, false>(o3)) { d.q50 = true; d.occ_q50 = o3; }
+    // fork: the i-quant downs (kIqDownGeo; their occupancy is their own, so the other formats' launches do not change; a failed set-up leaves those layers as they were)
+    if constexpr (kIqDownGeo) {
+        if (int oi = 1 << 20; d.ok && iqd_cuda_requested() && setup_one<T_IQ3_S, false>(oi) && setup_one<T_IQ3_XXS, false>(oi) && setup_one<T_IQ4_XS, false>(oi)) {
+            d.iqd = true;
+            d.occ_iqd = oi;
+        }
+    }
     // The K-quant experts of UD-Q4_K_XL - gate/up Q4_K / Q5_K, down Q5_1 (or Q8_0) - on native_kernel instead of MMQ (libstrata_kq).  On CUDA they are the
     // default on the cards the i-quant default rule takes (fused_tile::kq_takes: sm_86-class and sm_120 with 80+ SMs, the staged launches on 40-79 SMs unless
     // STRATA_PF_FUSED_SM40=0), STRATA_PF_FUSED_KQ=1 sets them up on every sm_80+ card, STRATA_PF_FUSED_KQ=0 (or STRATA_PF_FUSED=0, native_supported) leaves them on MMQ.
@@ -3280,6 +3306,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
 #else
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
+    if (is_iq_down(t)) return kIqDownGeo && d.iqd && !d.t75 && d.occ_nt <= 0 && !d.ws;   // fork: STRATA_PF_FUSED_IQD (not on Turing, not with the NT = 256 / warp-specialized opt-ins: no such instances)
     if (t == T_Q5_1) return d.kq;    // STRATA_PF_FUSED_KQ=1 (behind a K-quant gate/up only: native_supported)
     if (t == T_TQK7 || t == T_TQ2_T) return d.tq;   // STRATA_PF_FUSED_TQ=1 (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.nvfp4;               // (behind an NVFP4 gate/up only: native_supported)
@@ -4055,6 +4082,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else if (g.d_type == T_Q8_0) {   // STRATA_PF_FUSED_Q8D=1 (d_covered_on checked d.q8d above); A2's instances and occupancy
         const unsigned g8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
         launch<T_Q8_0, false>(ww, g8, b, g, tb, ha, src, nullptr, dm, s);
+    } else if (kIqDownGeo && is_iq_down(g.d_type)) {   // fork: an i-quant down (d_covered_on checked d.iqd above); its own occupancy
+        if constexpr (kIqDownGeo) {
+            const unsigned gi = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_iqd);
+            if (g.d_type == T_IQ3_S) launch<T_IQ3_S, false>(ww, gi, b, g, tb, ha, src, nullptr, dm, s);
+            else if (g.d_type == T_IQ3_XXS) launch<T_IQ3_XXS, false>(ww, gi, b, g, tb, ha, src, nullptr, dm, s);
+            else launch<T_IQ4_XS, false>(ww, gi, b, g, tb, ha, src, nullptr, dm, s);
+        }
     } else if (kKqDownGeo && g.d_type == T_Q4_K) {   // UD-IQ4_XS: an IQ4_XS gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
         const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
         launch<T_Q4_K, false>(ww, g4, b, g, tb, ha, src, nullptr, dm, s);

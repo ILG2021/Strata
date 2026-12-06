@@ -505,14 +505,14 @@ export function createControl({ control = findControl(), env = process.env, run 
     },
     /** Fork: whether a Qwen3.6 GGUF has down projections q36_fast_requant.py would convert. Resolves { code: 0 nothing | 1 would convert | 2 not
      * a Qwen3.6 file, convert, slow, layers }; reads the file's header only, never the network. */
-    async fastRequantCheck(src) {
-      const result = await call([src, '--check', '--json'], { timeoutMs: 120_000, boot: 'fastrequant' });
+    async fastRequantCheck(src, { fusedIqDowns = false } = {}) {   // fork: fusedIqDowns - every card takes the engine's fused i-quant downs (the tool's --fused-iq-downs)
+      const result = await call([src, '--check', '--json', ...(fusedIqDowns ? ['--fused-iq-downs'] : [])], { timeoutMs: 120_000, boot: 'fastrequant' });
       return result.json ?? { code: 2, error: result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'the check did not answer' };
     },
     /** Fork: write the converted file `out` from `src` (a few minutes; local only). `onEvent` gets { progress } lines. Resolves the result record
      * { done, converted, slow, bytes, seconds }; a failure is a ControlError. */
-    async fastRequant(src, out, { onEvent = null, signal = null } = {}) {
-      const result = await call([src, out, '--json'], { timeoutMs: 3 * 3600_000, boot: 'fastrequant', onLine: onEvent ?? (() => {}), signal });
+    async fastRequant(src, out, { onEvent = null, signal = null, fusedIqDowns = false } = {}) {
+      const result = await call([src, out, '--json', ...(fusedIqDowns ? ['--fused-iq-downs'] : [])], { timeoutMs: 3 * 3600_000, boot: 'fastrequant', onLine: onEvent ?? (() => {}), signal });
       if (result.json?.done) return result.json;
       throw new ControlError(result.json?.error ?? (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'The model file could not be optimized.'),
         { exitCode: result.code, output: result.json });

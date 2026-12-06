@@ -190,6 +190,21 @@ class WholeFile(unittest.TestCase):
             self.assertEqual(types["blk.0.ffn_down_exps.weight"], 13)
             self.assertEqual(types["blk.1.ffn_down_exps.weight"], 18)
 
+    def test_fused_iq_downs_leave_the_i_quant_downs_and_convert_a_q4_k_down(self):
+        # fork (2026-12-06): every card sm_80+, the engine's fused kernels read IQ4_XS / IQ3_S / IQ3_XXS downs as they are (--fused-iq-downs)
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            src = self.make(d, [(22, 22, 23), (22, 22, 21), (22, 22, 18), (22, 22, 12), (12, 12, 13)], dup_key=False)
+            code, info = F.check(src, fused_iq_downs=True)
+            self.assertEqual((code, info["convert"], info["slow"]), (1, 1, []))
+            r = F.run(src, d / "out.gguf", fused_iq_downs=True)
+            self.assertEqual((r["converted"], r["slow"]), (1, []))
+            types = {t.name: t.type_id for t in GGUFFile(d / "out.gguf").tensors}
+            self.assertEqual([types[f"blk.{i}.ffn_down_exps.weight"] for i in range(4)], [23, 21, 18, 13])
+            only_iq = self.make(d, [(22, 22, 23), (22, 22, 21)], dup_key=False, name="iq.gguf")
+            self.assertEqual(F.check(only_iq, fused_iq_downs=True)[0], 0, "UD-IQ3_S on an RTX 30+: nothing to convert")
+            self.assertEqual(F.check(only_iq)[0], 1, "the same file for an RTX 20 card: converted as before")
+
     def test_iq3_s_downs_become_q5_0_in_worker_processes(self):
         # mradermacher's Ornith IQ3_S: IQ3_S everywhere, the MTP block too; the downs become Q5_0 (the same values), gate / up stay
         import os
