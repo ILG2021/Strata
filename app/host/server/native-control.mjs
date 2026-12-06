@@ -782,7 +782,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     an unknown one keeps every conversion. The mode is part of the run config's mark, so a file checked for other cards is checked again. */
  function computeCap(a){let t=String(a??'').trim().toLowerCase();if(t.startsWith('sm_'))t=t.slice(3);const [maj,min]=t.split('.');const M=Number(maj);if(!t||!Number.isFinite(M))return 0;
   return min===undefined?M:M*10+(Number.isFinite(Number(min))?Number(min):0);}
- function fusedIqDowns(){const gpus=(snapshot.hardware?.gpus??[]).filter(g=>g.usable!==false&&(!g.vendor||String(g.vendor).toLowerCase()==='nvidia'));
+ function fusedIqDowns(){if(String(process.env.STRATA_FAST_REQUANT??'').toLowerCase()==='all')return false;   /* (STRATA_FAST_REQUANT=all: every conversion, whatever the cards: the way back) */
+  const gpus=(snapshot.hardware?.gpus??[]).filter(g=>g.usable!==false&&(!g.vendor||String(g.vendor).toLowerCase()==='nvidia'));
   return gpus.length>0&&gpus.every(g=>computeCap(g.arch)>=80);}
  async function ensureFastFormats(job,args,configFile,config){
   const keep={config};
