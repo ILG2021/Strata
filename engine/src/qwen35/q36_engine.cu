@@ -3013,6 +3013,12 @@ struct Engine {
         pos = at;
         sess[(size_t) cur].pos = at;
         set_delta(rdelta);
+        // (fork) the ring checkpoints (ckpt_save) were taken from the tokens the session held before: another
+        // conversation's past the shared start, so resume_len must not offer them for this one
+        Sess& s0 = sess[(size_t) cur];
+        s0.ckpts.clear();
+        s0.ckpt_next = 0;
+        s0.ckpt_last_k = at / std::max<int64_t>(1, ckpt_every);
     }
     /// Bytes of one cache cell over every attention layer (the MTP block's too), K and V.
     size_t kv_cell_bytes() const {
@@ -6553,8 +6559,32 @@ struct Serve {
         // --prompt-cache: a solo text request resumes from the longest held start (a checkpoint, the moved-out
         // conversation); a request with pictures keeps the checkpoints only when it continues the held tokens
         const bool ck = ckpt_on() && !adm && !geni;
-        if (ck) reuse = ckpt_resume(ss, ids, reuse);
-        else if (ckpt_on()) {
+        if (ck) {
+            // (fork) diagnostics: where this prompt parts from the longest checkpoint held, said on every request
+            const size_t live_reuse = reuse;
+            const Ckpt* lc = nullptr;
+            bool lc_held = false;
+            for (const Ckpt& c : checks)
+                if (!lc || c.ids.size() > lc->ids.size()) lc = &c;
+            for (const Ckpt& c : held)
+                if (!lc || c.ids.size() > lc->ids.size()) { lc = &c; lc_held = true; }
+            size_t lc_len = 0, lc_share = 0;
+            int32_t t_here = -1, t_there = -1;
+            if (lc) {
+                lc_len = lc->ids.size();
+                const size_t n = std::min(lc_len, ids.size());
+                while (lc_share < n && lc->ids[lc_share] == ids[lc_share]) ++lc_share;
+                if (lc_share < n) { t_here = ids[lc_share]; t_there = lc->ids[lc_share]; }
+            }
+            const uint64_t hits0 = lib_hits;
+            reuse = ckpt_resume(ss, ids, reuse);
+            std::fprintf(stderr, "strata-q36: prompt cache: %zu tokens, resumed at %zu (live %zu%s); %zu checkpoints (%zu aside); "
+                         "the longest%s holds %zu and shares %zu with this prompt", ids.size(), reuse, live_reuse,
+                         lib_hits != hits0 ? ", library" : "", checks.size(), held.size(), lc_held ? " (aside)" : "", lc_len,
+                         lc_share);
+            if (t_here >= 0) std::fprintf(stderr, " (token %d here, %d there)", (int) t_here, (int) t_there);
+            std::fputc('\n', stderr);
+        } else if (ckpt_on()) {
             if (reuse == 0) checks.clear();
             drop_held(nullptr);
         }
