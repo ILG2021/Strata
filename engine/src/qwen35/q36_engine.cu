@@ -6656,6 +6656,14 @@ struct Serve {
             add_check(cut.first, ids, cut.second);
             if (cut.second) lib_add(cut.first, ids);   // --prompt-library: the system prompt, for the other conversations
         }
+        if (ck) {   // (fork) diagnostics: the checkpoints this request leaves (the cuts it asked for, then what is held)
+            std::fprintf(stderr, "strata-q36: prompt cache: cuts asked at");
+            for (const auto& cut : cuts) std::fprintf(stderr, " %lld%s", (long long) cut.first, cut.second ? "(root)" : "");
+            std::fprintf(stderr, "%s; checkpoints held at", cuts.empty() ? " none" : "");
+            for (const Ckpt& c : checks) std::fprintf(stderr, " %zu%s", c.ids.size(), c.root ? "(root)" : "");
+            std::fprintf(stderr, "%s", cancelled ? " (read cancelled)" : "");
+            std::fputc('\n', stderr);
+        }
         if (!cancelled) {
             part0 = got;
             got += E.process(ids.data() + reuse + got, fresh - got, on_chunk);
