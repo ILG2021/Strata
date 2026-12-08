@@ -5198,6 +5198,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     }
     size_t staging = plan.staging;
     const int S = plan.S;
+    // (fork) the figures a default prompt chunk for small cards is set from (2026-12-08: 8 GB laptop, 1024 fits, 1536 drops staging)
+    std::fprintf(stderr, "strata-q36: hybrid plan: %.2f GiB free after the buffers (prompt chunk %d), staging %.2f GiB %s, %d expert slots per layer\n",
+                 (double) fr / (1 << 30), E.tmax, (double) hin.staging_full / (1 << 30), plan.dropped_staging ? "dropped" : "kept", plan.S);
     if (!plan.fits) {
         err = "not enough VRAM left for the hybrid experts' buffers and slots (" + std::to_string((plan.need >> 20)) +
               " MiB needed, " + std::to_string(fr >> 20) + " MiB free after the weights, the context and the sessions): use "
@@ -7048,6 +7051,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.peer_reserve_mib = peer_reserve;
     E.expert_profile = expert_profile;
     E.use_graph = graph;
+    const bool chunk_auto = chunk == 0;
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -7094,6 +7098,12 @@ int strata::qwen35::run(int argc, char** argv) {
         if (std::getenv("STRATA_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "strata-q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
+    }
+    {   // (fork) always said: the free VRAM the chunk rule sees and the chunk taken
+        size_t fr0 = 0, tot0 = 0;
+        CK(cudaMemGetInfo(&fr0, &tot0));
+        std::fprintf(stderr, "strata-q36: VRAM before the buffers: %.2f of %.2f GiB free; prompt chunk %d (%s)\n",
+                     (double) fr0 / (1 << 30), (double) tot0 / (1 << 30), chunk, chunk_auto ? "auto" : "--prefill");
     }
     E.own_ckpts = !(serve_mode && prompt_cache > 0 && batch < 2);   // (one session with --prompt-cache: Serve's checkpoints)
     E.init(m, ctx, chunk, batch, vision);
