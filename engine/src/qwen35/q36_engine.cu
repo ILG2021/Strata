@@ -6585,6 +6585,10 @@ struct Serve {
             if (t_here >= 0) std::fprintf(stderr, " (token %d here, %d there)", (int) t_here, (int) t_there);
             std::fputc('\n', stderr);
         } else if (ckpt_on()) {
+            // (fork) diagnostics: a batch-admitted or picture request does not use the checkpoints and may drop them
+            std::fprintf(stderr, "strata-q36: prompt cache: not used by this %s request (%zu tokens, resumed at %zu): %s, %zu aside dropped\n",
+                         adm ? "batch-admitted" : "picture", ids.size(), reuse,
+                         reuse == 0 ? "its checkpoints dropped" : "its checkpoints kept", held.size());
             if (reuse == 0) checks.clear();
             drop_held(nullptr);
         }
