@@ -3,7 +3,7 @@ import { tr } from '../lib/i18n';
 import { Icon } from './ui';
 import { FloatingMenu } from './FloatingMenu';
 import { cx } from '../lib/format';
-import { versionNote, isInklingPrimary, orderInklingSizes, orderHy4Sizes, orderQwen36Sizes, type CatalogVersion } from '../lib/native-catalog';
+import { versionNote, isInklingPrimary, orderInklingSizes, orderHy4Sizes, orderQwen36Sizes, GLIMMER_FAMILY, type CatalogVersion } from '../lib/native-catalog';
 import { nvfp4Version } from '../lib/native-names';
 import { fitOn, recommendedVersions, versionFit, versionGroups, type CacheChoice, type FitHardware, type PcPick } from '../lib/native-fit';
 
@@ -96,6 +96,9 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   const qwen4List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen4-35b-a3b')        // Qwen4-35B-A3B: its three builds, Compact, Balanced, Ultra, all at the top
     ? versions.filter(v => !apart.has(v.id))
     : null;
+  const glimmerList = versions.length > 0 && versions.every(v => v.sourceFamily === GLIMMER_FAMILY)        // Muse Glimmer 1.5: ISTA-DASLab's builds first, then Unsloth's and Meta's
+    ? versions.filter(v => !apart.has(v.id))
+    : null;
   const qwen36List = versions.length > 0 && versions.every(v => v.sourceFamily === 'qwen36' || v.sourceFamily === 'ornith')
     ? orderQwen36Sizes(versions.filter(v => !apart.has(v.id)))
     : null;
@@ -103,8 +106,8 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     ? (showRecommended
         ? { top: inklingList.filter(v => !v.custom && isInklingPrimary(v.model)) as CatalogVersion[], more: inklingList.filter(v => v.custom || !isInklingPrimary(v.model)) as CatalogVersion[] }
         : { top: inklingList as CatalogVersion[], more: [] as CatalogVersion[] })
-    : hy4List ?? lingList ?? qwen4List
-      ? { top: (hy4List ?? lingList ?? qwen4List) as CatalogVersion[], more: [] as CatalogVersion[] }
+    : hy4List ?? lingList ?? qwen4List ?? glimmerList
+      ? { top: (hy4List ?? lingList ?? qwen4List ?? glimmerList) as CatalogVersion[], more: [] as CatalogVersion[] }
       : qwen36List
         ? { top: qwen36List as CatalogVersion[], more: [] as CatalogVersion[] }
         : versionGroups(versions, apart, downloaded, recommendedIds);

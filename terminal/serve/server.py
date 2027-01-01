@@ -339,6 +339,8 @@ from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
+from serve import muse_kind  # noqa: E402
+from serve import muse_dialect  # noqa: E402
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -869,10 +871,11 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False):
+                 inkling: bool = False, muse: bool = False):
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
+        muse = bool(muse) or getattr(self, "_shape_muse", False)
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
@@ -884,14 +887,16 @@ class StrataEngine:
         self._shape_inkling = inkling   # restart() and the retries below build again from this instance
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
         self.q4s_engine = qwen4_kind.is_strata_q4_exe(exe)       # the standalone strata-q4-lite (serve/qwen4_kind.py): Qwen4's .strata builds, the Ling line protocol, its own GEN keys, no logprobs / logit bias
+        self.muse_engine = muse or muse_kind.is_muse_exe(exe)    # Muse Glimmer 30B (serve/muse_kind.py, engine strata-glimmer): the arch or the program name says it
+        self._shape_muse = muse                                  # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.q4s_engine) and k == "--model")}
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.q4s_engine or self.muse_engine) and k == "--model")}
         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
-        ctx_flag = "--max-context" if "--max-context" in args else "--max-ctx" if "--max-ctx" in args else "--context"
+        ctx_flag = "--max-context" if "--max-context" in args else "--max-ctx" if "--max-ctx" in args else "--ctx" if self.muse_engine and "--ctx" in args else "--context"
         self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
@@ -1093,7 +1098,9 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
-        if asked and self.batch != asked:
+        if self.muse_engine and self.batch <= 1:         # strata-glimmer says batch_slots=1 for a plain start: one request at a time (GEN), not a one-slot batch
+            self.batch = 0
+        if asked and self.batch != asked and not (self.muse_engine and asked == 1):
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
         _bg = args[args.index("--batch-groups") + 1] if "--batch-groups" in args else "default"
@@ -1503,7 +1510,38 @@ class StrataEngine:
         return f" pen_from={orig_len - 1}"
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, q4s: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, q4s: bool = False, muse: bool = False) -> str:
+        if muse:
+            # Muse Glimmer (serve/muse_kind.py): temperature, top_p, top_k, min_p, the penalties and their window, seed, and one image=<path> per picture.  logprobs and logit_bias are a 400 before this
+            keys = ""
+            t = sampling.get("temperature")
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0:
+                keys += f" temperature={float(t)!r}"
+            tp = sampling.get("top_p")
+            if isinstance(tp, (int, float)) and not isinstance(tp, bool) and float(tp) < 1.0:
+                keys += f" top_p={float(tp)!r}"
+            tk = sampling.get("top_k")
+            if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 1:
+                keys += f" top_k={tk}"
+            mp = sampling.get("min_p")
+            if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
+                keys += f" min_p={float(mp)!r}"
+            on = False
+            for word, key, neutral in (("repetition_penalty", "penalty_repeat", 1.0), ("frequency_penalty", "penalty_freq", 0.0),
+                                       ("presence_penalty", "penalty_present", 0.0)):
+                v = sampling.get(word)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) != neutral:
+                    keys += f" {key}={float(v)!r}"
+                    on = True
+            if on:
+                pln = sampling.get("penalty_last_n")
+                keys += f" penalty_last_n={pln if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0 else 64}"
+            seed = sampling.get("seed")
+            if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
+                keys += f" seed={seed}"
+            for p in sampling.get("strata_hy4_images") or []:                  # files the engine reads itself, in prompt order (prepare())
+                keys += " image=" + muse_kind.encode_path(p)
+            return keys
         if q4s:
             # Qwen4's standalone engine (serve/qwen4_kind.py, qwen4_family.STRATA_GEN_KEYS): temperature, top_p, top_k (at most 64), min_p, the three penalties and their window, seed.  Never hold=, logprobs=, image=, the
             # loop keys or any other: the engine answers `ERR unsupported key` (pen_from is added per continued leg by pen_from_key; thinking= is not needed: the template carries the level)
@@ -2131,6 +2169,8 @@ class StrataEngine:
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
+        if getattr(self, "muse_engine", False):          # strata-glimmer has no BCO line
+            return
         picked = []
         total = len(lead_prompt)
         def seen() -> int:
@@ -2303,10 +2343,12 @@ class StrataEngine:
                                    inkling=getattr(self, "inkling_engine", False),
                                    ling32=getattr(self, "ling32_engine", False),
                                    split=getattr(self, "split_engine", False),
-                                   q4s=getattr(self, "q4s_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+                                   q4s=getattr(self, "q4s_engine", False),
+                                   muse=getattr(self, "muse_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
+        exclusive_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))   # Glimmer reads pictures on the solo path only (GEN, never BGEN)
         want_lp = top_logprobs(sampling or {}) is not None
         if want_lp:
             cancel._strata_lp_lines = LPLines(cancel)
@@ -2360,7 +2402,24 @@ class StrataEngine:
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
-                if getattr(self, "inkling_engine", False) and self.batch > 1:
+                if exclusive_images:
+                    # the control lines stay with this request, so nothing new enters a slot; the requests already in one end
+                    # by themselves (their BDONE needs no control line), and then the picture runs alone
+                    while True:
+                        if cancel.is_set():
+                            return
+                        if self.gen != born or not self.alive():
+                            raise EngineDied("the engine restarted while a request with a picture waited for its turn")
+                        deadline = getattr(cancel, "_strata_queue_deadline", None)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        with self.slot_cv:
+                            if not any(self.slot_busy):
+                                break
+                            self.slot_cv.wait(timeout=1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic())))
+                        yield None
+                    solo = True
+                elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
@@ -2397,7 +2456,7 @@ class StrataEngine:
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                        if (reserved is None and not out and not embeddings and not getattr(self, "muse_engine", False) and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
@@ -2406,7 +2465,7 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
-                    for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
+                    for x in self._control(cancel, arrived, stop_when=None if exclusive_images else others, on_quiet=give_way,
                                            want_lp=want_lp, lines_q=lines_q):
                         while pending:
                             t = pending.pop(0)
@@ -2431,6 +2490,8 @@ class StrataEngine:
                             self.slot_claims.discard(reserved)
                             self.slot_cv.notify_all()
                         reserved = None
+                    if exclusive_images:
+                        return                              # it ran to its end on the solo path
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
@@ -2544,7 +2605,7 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
+                        if (not asked and not embeddings and not getattr(self, "muse_engine", False) and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
@@ -2922,8 +2983,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False), muse=getattr(self, 'muse_engine', False))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False), muse=getattr(self, 'muse_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -3849,6 +3910,8 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         return None
     if qwen4_kind.is_qwen4(cfg):                 # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high) and the prompt must be exactly the template's, so the level never moves to the end
         return None
+    if muse_kind.is_muse(cfg):                   # Muse Glimmer: its template writes the level into the system turn, and the engine has no trailing effort turn
+        return None
     if cfg.get("arch") == "hy4-flash":           # the Hy4-Flash GGUF engine (inside the Strata engine, which does know the flag) has no trailing effort turn: the level stays where its template puts it
         return None
     try:
@@ -3966,7 +4029,7 @@ def mtp_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = None) -
     """The arguments to start again with when an Auto start that picked DFlash2 ends before the engine is ready: the same start with the MTP (or no drafter, when
     the MTP layer is not on this computer). None when there is nothing to retry: the person named DFlash2 themselves (that start fails with its reason, as it
     should), the choice was not DFlash2, or the MTP arguments are the same. Builds the arguments without any line or note (engine_args announce=False)."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or muse_kind.is_muse(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
         return None
@@ -3984,7 +4047,7 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     """The arguments to start again with when an Auto start ends before the engine is ready because a card ran out of memory: the same start with no drafter
     (the draft layer and DFlash2's buffers are the biggest optional part on a card that is short), never the MTP in place of DFlash2.  None when the drafting
     was not Auto (the person named a drafter: that start fails with the engine's reason), when the first start has no drafter anyway, or when nothing differs."""
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or muse_kind.is_muse(cfg):
         return None
     if drafting.normalize(cfg.get("drafting")) != "auto" or "args" not in cfg:
         return None
@@ -4014,6 +4077,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         return inkling_kind.engine_args(cfg, exe, announce=announce)
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
         return ling32_kind.engine_args(cfg, exe, announce=announce)
+    if muse_kind.is_muse(cfg):                   # the Muse Glimmer engine takes its own flags (serve/muse_kind.py)
+        return muse_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
     # "user_args" (strata_control/user_args.py): the options the person set by hand, over the generated ones at every start,
     # so a setup run or the app rewriting "args" cannot undo them (#3216 #3215 #3270)
@@ -4370,7 +4435,7 @@ def pre26_metal_defaults(env: dict, cfg: dict, *, platform_name: str | None = No
     supports_metal4(), Hy4 compiles with a fallback) and are left alone.  Says why, once per process and macOS version.  Returns the names added."""
     if (platform_name or sys.platform) != "darwin" or cfg.get("backend") != "metal":
         return []
-    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg):
+    if hy4_kind.is_hy4(cfg) or inkling_kind.is_inkling(cfg) or ling32_kind.is_ling32(cfg) or muse_kind.is_muse(cfg):
         return []
     from strata_control import mac_fit
     ver = mac_fit.macos_version() if version is None else version
@@ -4546,6 +4611,7 @@ def refuse_for_split(engine, req: dict) -> None:
     inkling_kind.refuse(engine, req)
     ling32_kind.refuse(engine, req)
     qwen4_kind.refuse(engine, req)
+    muse_kind.refuse(engine, req)
     if not getattr(engine, "split_engine", False):
         return
     if top_logprobs(req) is not None:
@@ -4694,6 +4760,12 @@ class Service:
         if self.ling32:
             self.stop_ids |= ling32_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + ling32_kind.literal_tags(tokenizer))
+        self.muse = getattr(engine, "muse_engine", False) is True        # the Muse Glimmer engine: <|eot|> ends a turn; its tagged texts stay text in a message
+        if self.muse:
+            self.stop_ids = set(self.stop_ids) | muse_kind.end_ids(tokenizer)
+            if isinstance(engine, StrataEngine):
+                engine._model_eos_ids = self.stop_ids.copy()
+            self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())))
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + hy4_kind.literal_tags(tokenizer))
@@ -4969,12 +5041,12 @@ class Service:
         return asked if isinstance(asked, str) and asked in self.aliases else self.model
 
     _STRATA_MODEL_PREFIXES = (
-        "inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen3.8-flash-next", "qwen3.6-", "qwen3.5-", "ornith-1.5-",
+        "inkling-2-mini", "hy4-flash", "ling-3.2-air", "muse-glimmer", "qwen3.8-flash-next", "qwen3.6-", "qwen3.5-", "ornith-1.5-",
     )
     # #6778: the catalog's own size names ("iq3_s", "q2_0", "ud-q4_k_xl", "ud-iq4_xs-v31", "sq-15", "gyro-s") are Strata ids
     # too: a client set to one of them while another size is loaded gets the error, not the loaded model's answer.
     _STRATA_SIZE_NAME = re.compile(r"(?:(?:ud-)?i?q\d_[0-9a-z_]+(?:-v\d+)?|sq-\d+|gyro-[a-z])\Z")
-    _FAMILY_PREFIX = re.compile(r"(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air)-")
+    _FAMILY_PREFIX = re.compile(r"(?:qwen3\.8-flash-next|qwen3\.6-35b-a3b|ornith-1\.5-35b-a3b|hy4-flash|inkling-2-mini|ling-3\.2-air|muse-glimmer)-")
 
     @classmethod
     def is_strata_model_id(cls, asked_l: str) -> bool:
@@ -5002,7 +5074,8 @@ class Service:
         if not self.strict_model:
             if any(n.startswith(asked_l + "-") for n in loaded_l):
                 return None
-            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air"):
+            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") \
+                    or (getattr(self, "muse", False) and asked_l == "muse-glimmer"):
                 return None
         is_strata_id = self.is_strata_model_id(asked_l)
         if not self.strict_model and not is_strata_id:
@@ -5035,10 +5108,10 @@ class Service:
 
     def has_vision(self) -> bool:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
-        or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
+        or an in-process Hy4-Flash / Inkling-2-Mini / Muse Glimmer engine that reported `images=1`."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "muse", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -5595,7 +5668,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4)
+        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, muse=getattr(self, "muse", False))
         if self.shared_path:
             try:
                 if self.shared:
@@ -6018,7 +6091,8 @@ class Service:
                                 self.vision.encode(src)
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
-                            Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                            raw = src if isinstance(src, bytes) else Vision.load(src)
+                            (muse_kind.normalize_image if getattr(self, "muse", False) else Vision.normalize)(raw)
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -6068,8 +6142,9 @@ class Service:
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air: in-process engine reads pictures directly (INFO images=1)
-            kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else hy4_kind
+        extra_image_tokens = 0                       # Muse Glimmer: the context the pictures take beyond their one placeholder id each
+        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "muse", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
+            kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else muse_kind if getattr(self, "muse", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
@@ -6089,7 +6164,7 @@ class Service:
                     pass
 
             def picture(data, _cap=ink_cap if self.inkling else 0):     # #7043: the CPU picture reader gets a bounded picture
-                data = Vision.normalize(data)
+                data = muse_kind.normalize_image(data) if getattr(self, "muse", False) else Vision.normalize(data)
                 if _cap:
                     data, note = inkling_kind.cap_picture(data, _cap)
                     if note:
@@ -6110,6 +6185,9 @@ class Service:
                           f"this request may stay silent for up to {allow:.0f} s", flush=True)
             else:
                 self.embeddings.hy4 = written
+                if getattr(self, "muse", False):
+                    extra_image_tokens = muse_kind.extra_prompt_tokens(written, patch_count=ids.count(muse_kind.PATCH),
+                                                                       info=getattr(self.engine, "info", None))
             images = []
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
@@ -6174,7 +6252,7 @@ class Service:
                 ctx = getattr(self.engine, "known_ctx", 0)
                 if ctx <= 0:
                     raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            room = ctx - CTX_SLACK - len(ids)
+            room = ctx - CTX_SLACK - len(ids) - extra_image_tokens
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
                 if room < 1:
                     # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
@@ -6781,7 +6859,15 @@ class Service:
                                     if thought >= budget and parser.clean and not detok.pending():
                                         wrap = True
                                         break
-                                if force:
+                                if force and self.muse:
+                                    # its parser may rescue a bogus partial call from the reasoning channel: only a complete call ends the
+                                    # force, which may open at any channel boundary (the base parser's state is always "content")
+                                    if any(ev.kind == "tool_call" and getattr(getattr(ev, "call", None), "name", None) in declared for ev in evs):
+                                        force = None
+                                    elif parser.force_open and not detok.pending():
+                                        opens = True
+                                        break
+                                elif force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                         force = None    # the model is writing a call of its own
                                     elif parser.state == "content" and parser.clean and not detok.pending():
@@ -6987,13 +7073,15 @@ class Service:
                                     opener = INKLING_ANSWER_OPENER
                             else:
                                 budget = st["thinking_budget"] = None
-                            text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                            text = ((getattr(parser, "wrap_up_for_force", None) if force else None) or getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")
+                        elif self.muse:                 # the open channel is closed first; its ` to=NAME` header follows without a blank line
+                            text = (parser.wrap_up_for_force if parser.channel_open else "") + force
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
-                        force = None
+                        forced, force = force, None
                         extra = self.tok.encode(text, parse_special=True)
                         short = getattr(parser, "wrap_up_short", None)
-                        if wrap and short and max_new - n - len(extra) < max(8, (max_new - n) // 2):
+                        if wrap and short and not (self.muse and forced) and max_new - n - len(extra) < max(8, (max_new - n) // 2):
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
@@ -7051,7 +7139,7 @@ class Service:
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
                             seen = 0 if admission_rejected else prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read; #3040
-                            if (inkling_images or (hy4_images and getattr(self, "ling32", False))) and not admission_rejected and finish != "cancel":
+                            if (inkling_images or (hy4_images and (getattr(self, "ling32", False) or getattr(self, "muse", False)))) and not admission_rejected and finish != "cancel":
                                 # Inkling's and Ling-3.2-Air's pictures are ONE placeholder id each in `ids`; the engine expands them to the picture's tokens and its DONE line
                                 # counts those (the prompt it really read): that is the prompt_tokens a client is told
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
@@ -9328,7 +9416,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
-                            inkling=inkling_kind.is_inkling(cfg))
+                            inkling=inkling_kind.is_inkling(cfg), muse=muse_kind.is_muse(cfg))
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
             raise
@@ -9358,7 +9446,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
-                          inkling=inkling_kind.is_inkling(cfg2))
+                          inkling=inkling_kind.is_inkling(cfg2), muse=muse_kind.is_muse(cfg2))
     engine.info["split_fallback"] = True
     return engine
 
@@ -9387,7 +9475,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
             engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
-                                      inkling=inkling_kind.is_inkling(rc))
+                                      inkling=inkling_kind.is_inkling(rc), muse=muse_kind.is_muse(rc))
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
@@ -9455,7 +9543,8 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
             engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                          env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc))
+                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc),
+                                         muse=muse_kind.is_muse(rc))
     except BaseException:
         for e in engines.values():
             try:
@@ -9566,6 +9655,8 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     shape-engine `.strata`/`.gguf` file while `arch` / `exe` were left as the generic `strata-engine`."""
     if not isinstance(cfg, dict):
         return
+    if not cfg.get("arch") and muse_kind.is_muse(cfg):
+        cfg["arch"] = muse_kind.ARCH
     args = cfg.get("args")
     if not isinstance(args, list):
         return
@@ -9590,6 +9681,11 @@ def _autocorrect_shape_config(cfg: dict) -> None:
             cfg["arch"] = ling32_kind.ARCH
         if generic_exe:
             cfg["exe"] = ling32_kind.REFERENCE
+    elif muse_kind.is_muse_model_path(model_val):
+        if cfg.get("arch") != muse_kind.ARCH:
+            cfg["arch"] = muse_kind.ARCH
+        if generic_exe:
+            cfg["exe"] = muse_kind.REFERENCE
     elif ("inkling" in base and (base.endswith(".strata") or base.endswith(".gguf"))) or "--dspark" in args:
         if cfg.get("arch") != inkling_kind.ARCH:
             cfg["arch"] = inkling_kind.ARCH
@@ -9609,11 +9705,14 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     is_ling = ling32_kind.is_ling32(cfg)                # Ling-3.2-Air (tools/ling32_tokenizer.py)
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
-    if not is_hy4 and not is_ink and not is_ling:
+    is_muse = muse_kind.is_muse(cfg)                     # Muse Glimmer 30B: the GGUF's own metadata, written by `strata-glimmer --export-tokenizer`
+    if not is_hy4 and not is_ink and not is_ling and not is_muse:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
         elif model_raw and ling32_kind.is_ling32_model_path(model_raw):
             is_ling = True
+        elif model_raw and muse_kind.is_muse_model_path(model_raw):
+            is_muse = True
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
@@ -9626,6 +9725,24 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
+    if is_muse:                                         # the GGUF carries the whole tokenizer: the engine writes the serve folder itself, on this computer
+        try:
+            resolved = with_component_engine(dict(cfg))
+            exe = Path(resolved.get("exe") or "")
+            exe = exe if exe.is_absolute() else cwd / exe
+            if model_path is not None and model_path.is_file() and exe.is_file():
+                env = quiet_crash_env(dict(os.environ))
+                var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+                dirs = [str(exe.resolve().parent)] + [str(d) for d in (resolved.get("lib_dirs") or []) if Path(d).is_dir()]
+                env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+                done = subprocess.run([str(exe), "--export-tokenizer", str(model_path), str(tpath)],
+                                      capture_output=True, text=True, errors="replace", timeout=120, env=env)
+                if done.returncode == 0 and (tpath / "vocab.json").is_file():
+                    print(f"[strata] exported missing tokenizer via {exe.name} -> {tpath}", flush=True)
+                    return True
+        except Exception:                               # noqa: BLE001 - the caller says the tokenizer is missing
+            pass
+        return False
     try:
         tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "inkling_tokenizer")
     except Exception:                                   # noqa: BLE001
@@ -9835,7 +9952,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if _ds:                                             # DeepSeek: this Strata no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
+    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not muse_kind.is_muse(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
@@ -10080,11 +10197,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash"
-                       else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
+                       else "muse" if svc.muse else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
+        elif svc.muse:
+            svc._force_text = muse_dialect.force_text
         elif svc.ling32:
             svc._force_text = ling32_dialect.force_text
             ling32_dialect.set_default(ling32_kind.thinking_default(cfg))      # `--thinking on|off` of the launcher (cfg "thinking"); a request's own setting wins
@@ -10150,7 +10269,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg)).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), muse=muse_kind.is_muse(cfg)).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
     line = thinking_level_line(svc.config_effort, svc.inkling)
@@ -10311,7 +10430,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4)   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, muse=svc.muse)   # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

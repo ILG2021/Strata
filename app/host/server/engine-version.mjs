@@ -36,6 +36,7 @@ export function markEngine(catalog, engine) {
 /** The plain sentence for a refused install or load, or null when the engine is new enough. */
 export function engineRefusal(catalog, modelId, engine) {
   const size = catalog?.families?.flatMap(f => f.sizes ?? []).find(s => s.id === modelId);
+  if (size?.glimmer?.shipped === false) return size.offered_note || size.glimmer.backend_words || 'Muse Glimmer 1.5 has no engine for this computer in this release yet.';
   if (!size?.needsNewerEngine) return null;
   if (lacksProgram(size)) return `This model needs a newer engine: ${size.model} runs on a program the installed engine does not have yet. Update the engine in Settings, then try again.`;
   return `This model needs a newer engine: ${size.model} needs engine ${size.engine_min} or newer, and this one is ${engine?.version}. Update the engine in Settings, then try again.`;

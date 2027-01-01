@@ -15,6 +15,7 @@ import { isHy4 } from './hy4.mjs';
 import { isLing32 } from './ling32.mjs';
 import { isQwen4 } from './qwen4.mjs';
 import { isInkling } from './inkling.mjs';
+import { isGlimmer } from './glimmer.mjs';
 
 /** Every top-level key a run config may carry: what setup writes, what serve/server.py reads, the app's own fields. */
 export const KNOWN_KEYS = new Set([
@@ -26,7 +27,7 @@ export const KNOWN_KEYS = new Set([
   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
   'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
-  'thinking', 'engine_ready_s', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch','ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
+  'thinking', 'engine_ready_s', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'glimmer_mmproj', 'glimmer_draft', 'glimmer_vision_device', 'slot_cache_mib', 'family', 'loop_direct_t1', 'state_epoch','ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
   'fast_checked',   // fork: the model file q36_fast_requant last checked (native-control.mjs ensureFastFormats)
 ]);
 
@@ -37,6 +38,7 @@ const INKLING_REASONING = ['low', 'medium', 'high', 'none', 'off'];   // Inkling
 const HY4_REASONING = ['none', 'off', 'high', 'max'];
 const LING32_REASONING = ['none', 'off', 'low', 'medium', 'high', 'max'];
 const QWEN4_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // Qwen4-35B-A3B: four levels (off, low, high, xhigh); the other words are put on the nearest one   // Ling-3.2-Air has no levels: none / off is off, any other word thinks
+const GLIMMER_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // Muse Glimmer 1.5 always thinks: none / off are read as low, max as xhigh
 const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
 const WHOLE = new Set(['top_k', 'penalty_last_n', 'repeat_last_n', 'seed']);
 
@@ -116,7 +118,7 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
     } else if (fields.has(key)) {
       const f = fields.get(key);
       if (value === '') continue;
-      const maxVal = (key === 'parallel' && isInkling(config)) ? 64 : f.max;
+      const maxVal = (key === 'parallel' && (isInkling(config) || isGlimmer(config))) ? 64 : f.max;
       if (f.type === 'number' && (typeof value !== 'number' || !Number.isInteger(value) || value < f.min || value > maxVal)) add('error', 'whole-range', key, { key, min: f.min, max: maxVal, value: show(value) }, `"${key}" must be a whole number from ${f.min} to ${maxVal}, not ${show(value)}.`);
       else if (f.type === 'boolean' && typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
       else if (f.type === 'enum' && !(key === 'drafting' && ((value === 'dfly2' && isHy4(config)) || (value === 'dspark' && isInkling(config)))) && !f.choices.includes(value)) add('error', 'choice', key, { key, choices: f.choices.join(', '), value: show(value) }, `"${key}" must be one of ${f.choices.join(', ')}, not ${show(value)}.`);
@@ -135,7 +137,7 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
-      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
+      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isQwen4(config) ? QWEN4_REASONING : isGlimmer(config) ? GLIMMER_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
     } else if (key === 'thinking') {   // Ling-3.2-Air and Qwen4-35B-A3B: whether a request that says nothing thinks (off unless the file says on)
       if (!['on', 'off'].includes(value)) add('error', 'choice', key, { key, choices: 'on, off', value: show(value) }, `"thinking" must be one of on, off, not ${show(value)}.`);
@@ -147,6 +149,10 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, '"loop_direct_t1" must be true or false.');
     } else if (key === 'qwen4_loop') {
       if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, '"qwen4_loop" must be the path of the Loop file, in quotes (leave the key out to turn Loop off).');
+    } else if (key === 'glimmer_draft' || key === 'glimmer_mmproj') {
+      if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, `"${key}" must be the path of a GGUF file, in quotes.`);
+    } else if (key === 'glimmer_vision_device') {
+      if (!['cpu', 'gpu', 'auto'].includes(value)) add('error', 'choice', key, { key, choices: 'cpu, gpu, auto', value: show(value) }, `"glimmer_vision_device" must be one of cpu, gpu, auto, not ${show(value)}.`);
     } else if (key === 'qwen4_mtp') {
       if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, '"qwen4_mtp" must be the path of the MTP sidecar file, in quotes.');
     } else if (key === 'qwen4_mtp_mode') {

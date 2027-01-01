@@ -131,7 +131,9 @@ HY4_SHAPE = "hy4"
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
-CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE})
+#: Meta Muse-Glimmer 1.5 30B is the fourth (`strata-glimmer`, component id strata-glimmer by the general rule): own program, no Qwen geometry, `--version` names it.
+GLIMMER_SHAPE = "glimmer"
+CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, GLIMMER_SHAPE})
 
 
 def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
@@ -141,6 +143,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
         base = "strata-inkling"
     elif shape == LING32_SHAPE:
         base = "strata-ling32"
+    elif shape == GLIMMER_SHAPE:
+        base = "strata-glimmer"
     else:
         base = "strata"
     win = target.startswith("windows") if target else (os.name == "nt")
@@ -151,7 +155,7 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 #: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
 EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B"}
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B"}
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -271,6 +275,10 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     elif shape == LING32_SHAPE:
         # Ling-3.2-Air's engine has no Qwen geometry either: `strata-ling32 --version` names it ("strata-ling32 <version>")
         if not first.startswith("strata-ling32"):
+            return False, NO_SHAPE_ANSWER
+    elif shape == GLIMMER_SHAPE:
+        # Muse-Glimmer 1.5's engine has no Qwen geometry either: `strata-glimmer --version` names it ("strata-glimmer <version> ...")
+        if not first.startswith("strata-glimmer"):
             return False, NO_SHAPE_ANSWER
     elif shape:
         ok, why = check_geometry(exe, shape, env, timeout)

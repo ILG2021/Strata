@@ -16,6 +16,7 @@ from strata_cli.launch import cmd as C
 from strata_cli.launch import modelstate
 from strata_cli.launch import runner as R
 from strata_cli.launch import settings as S
+from tests.terminal.launch_support import HW_24, Home, catalog
 from strata_control import qwen4_family as F
 ALL_READY = {k: True for k in F.LOOP_READY}          # the table with every (source, backend) supported: the behaviour of Loop on
 STRATA_READY = {k: True for k in F.STRATA_BUILD_FLAG_READY}          # the strata-q4-lite flag table with every flag ready
@@ -271,10 +272,16 @@ class Flags(unittest.TestCase):
         self.assertEqual((none.effort, none.loop, none.ple), (None, None, None))
 
     def test_bad_values_are_refused_in_plain_words(self):
-        for argv in (("--effort", "medium"), ("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
+        for argv in (("--effort", "lots"), ("--loop", "maybe"), ("--ple", "q5")):
             with self.assertRaises(SystemExit):
                 with mock.patch("sys.stderr"):
                     self.parse(*argv)
+
+    def test_medium_is_muse_glimmers_word_and_is_refused_for_this_model(self):
+        """The parser cannot know the family yet, so it lets `medium` (a Muse-Glimmer 1.5 level) through; apply_defaults refuses it here."""
+        self.assertEqual(self.parse("--effort", "medium").effort, "medium")
+        with Home(), self.assertRaisesRegex(ValueError, "not a thinking effort for Qwen4-35B-A3B"):
+            C.apply_defaults(S.LaunchSettings(family=FAM, model="Ultra", effort="medium"), catalog(HW_24))
 
     def test_flags_text_is_copyable_and_the_preset_round_trips(self):
         s = S.LaunchSettings(family=FAM, model="Ultra", effort="high", loop="on", ple="q8")

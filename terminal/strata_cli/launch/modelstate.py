@@ -98,7 +98,7 @@ def resolved_drafting(drafting: str | None, family: str | None, *, model_name: s
 def drafting_for_family(choice: str | None, family: str | None) -> str | None:
     """The Drafting choice to keep when the model changes to `family`: DFlash2/MTP/Off belong to Qwen3.8-Flash-Next (qwen, gyro, unsloth);
     native .strata models (Inkling-2-Mini, Hy4-Flash) keep 'off' or 'auto'; any other model (Coder, Swift, NVFP4) goes back to Auto (None)."""
-    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b"):
+    if family in ("inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b", "glimmer"):
         return choice if choice in ("auto", "off") else None
     from strata_control import drafting as _d
     return choice if (not family or family in _d.SUPPORTED_FAMILIES) else None
@@ -138,6 +138,9 @@ def mmproj_name(catalog, family: str | None) -> str:
     if family == "ling-3.2-air":
         from strata_control import ling32_family
         return ling32_family.VISION_FILE
+    if family == "glimmer":
+        from strata_control import glimmer_family
+        return glimmer_family.VISION_FILE
     if family == "qwen4-35b-a3b":
         from strata_control import qwen4_family
         return qwen4_family.VISION_FILE
@@ -173,6 +176,12 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     data = Path(data_dir) if data_dir else None
     if model_path:
         st.own_files = True
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            p = Path(model_path)
+            if wants_pictures and glimmer_family.mmproj_sidecar(p if p.is_file() else (glimmer_family.local_model_in(p) or p), data) is None:
+                st.parts.append(Part("mmproj", "the picture reader", round((glimmer_family.size_of(glimmer_family.MMPROJ_FILE) or 0) / 1e9, 2)))
+            return st
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
@@ -215,6 +224,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         elif family == "inkling-2-mini":
             from strata_control import inkling_family
             v_gb = round(inkling_family.FILES[inkling_family.VISION_FILE][0] / 1e9, 2)
+        elif family == "glimmer":
+            from strata_control import glimmer_family
+            v_gb = round((glimmer_family.size_of(glimmer_family.VISION_FILE) or 0) / 1e9, 2)
         for m in fp.missing():
             if m.kind == "mtp" and mtp != "off":
                 st.parts.append(Part("mtp", "the draft layer", MTP_FETCH_GB))
@@ -222,7 +234,7 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 st.parts.append(Part("mmproj", "the picture reader", v_gb))
         images = (desc or {}).get("images") if desc is not None else ("cpu" if fp.mmproj else "off")
         if wants_pictures and (images in (None, "off")) and not any(p.kind == "mmproj" for p in st.parts):
-            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
+            if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b", "glimmer"):
                 own_dir = fp.weights[0].parent if fp.weights else None
                 if not reader_present(catalog, family, [st.folder, *data_places(catalog, data)], own=own_dir):
                     st.parts.append(Part("mmproj", "the picture reader", v_gb))
@@ -236,6 +248,36 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     if family and model:
         base = data or Path(catalog.data_dir())
         folder = catalog.model_folder(base, family, model)
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            canon = glimmer_family.resolve_build(model) or model
+            want_files = list(glimmer_family.files_of(canon, vision=False, dflash=mtp != "off"))
+            got_b, miss_b = 0, 0
+            for n in want_files:
+                expected = glimmer_family.size_of(n) or 0
+                p = folder / n
+                part = folder / (n + ".part")
+                try:
+                    if p.is_file():
+                        got_b += min(p.stat().st_size, expected) if expected else p.stat().st_size
+                    elif part.is_file():
+                        sz = part.stat().st_size
+                        got_b += min(sz, expected) if expected else sz
+                        miss_b += max(0, expected - sz)
+                    else:
+                        miss_b += expected
+                except OSError:
+                    miss_b += expected
+            v_size = glimmer_family.size_of(glimmer_family.MMPROJ_FILE) or 0
+            v_have = (folder / glimmer_family.MMPROJ_FILE).is_file()
+            if wants_pictures and v_have:
+                got_b += v_size
+            st.on_disk_gb = got_b / 1e9
+            if miss_b > 0:
+                st.parts.append(Part("weights", "the model", round((miss_b + (0 if (not wants_pictures or v_have) else v_size)) / 1e9, 1)))
+            elif wants_pictures and not v_have:
+                st.parts.append(Part("mmproj", "the picture reader", round(v_size / 1e9, 2)))
+            return st
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family

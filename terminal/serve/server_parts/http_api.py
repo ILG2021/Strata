@@ -333,7 +333,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -358,13 +358,13 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, muse=muse))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, muse: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -378,11 +378,13 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
         if key == "reasoning_effort":
             if hy4 and value == "xhigh":
                 value = "max"
+            elif muse and value == "max":              # Muse Glimmer's top level is xhigh
+                value = "xhigh"
             elif hy4 and value == "no_think":
                 value = "none"
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max, Qwen4-35B-A3B's thinking effort has xhigh
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()) + (("xhigh",) if qwen4 or muse else ()):    # Hy4's template also has max, Qwen4-35B-A3B's thinking effort has xhigh
                 raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
-                                 else "reasoning_effort: none, low, medium, high or xhigh" if qwen4
+                                 else "reasoning_effort: none, low, medium, high or xhigh" if qwen4 or muse
                                  else "reasoning_effort: none, low, medium or high")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
@@ -644,7 +646,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "muse-glimmer": "muse-glimmer"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -672,6 +674,9 @@ MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top
 # engine keeps its own top_k 64 / top_p 1.0.  Before, a request that named nothing got the engine's temperature 0 (greedy), which can loop.
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
+# Meta Muse-Glimmer 1.5 30B (strata_control/glimmer_family.py SAMPLING_DEFAULTS): temperature 1.0, top_p 0.95, top_k 64.
+MODEL_CARD_SAMPLING["muse-glimmer"] = {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+                                       "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64}}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)
@@ -852,6 +857,28 @@ _REFUSAL = re.compile(r"NoSuchTool|rejected before execution|unavailable tool|un
 def _refusal(text: str) -> bool:
     """#6120: a tool result in which the client says the tool called does not exist (so the call never ran)."""
     return bool(_REFUSAL.search(text or ""))
+
+
+#: The engine flags that switch the picture reader on (a bare `--vision`, or `--vision <file>` of a .strata build) and the ones that tune it.
+_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels", "--mmproj", "--vision-mode")
+
+
+def strip_vision_flags(args) -> list:
+    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels / --mmproj / --vision-mode (and their values)."""
+    out, items, i = [], [str(a) for a in args or []], 0
+    while i < len(items):
+        item = items[i]
+        nxt = items[i + 1] if i + 1 < len(items) else None
+        if item == "--vision":
+            i += 2 if nxt is not None and not nxt.startswith("--") else 1
+        elif item in _VISION_FLAGS_WITH_VALUE:
+            i += 2 if nxt is not None else 1
+        elif any(item.startswith(f + "=") for f in _VISION_FLAGS_WITH_VALUE):
+            i += 1
+        else:
+            out.append(item)
+            i += 1
+    return out
 
 
 def with_history_tools(tools, req) -> list:

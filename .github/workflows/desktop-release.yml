@@ -35,6 +35,7 @@ env:
   ARCHS: '75;86;89;120'
   BUNDLE_INKLING: 'false'   # Inkling-2-Mini's engine: not built or bundled for now (see its step)
   BUNDLE_QWEN4: 'true'      # Qwen4-35B-A3B's engine (shape q4_lite): built and bundled (see its step)
+  BUNDLE_GLIMMER: 'true'    # Muse Glimmer 1.5's engine (shape glimmer): built and bundled (see its step)
 
 jobs:
   windows-nvidia:
@@ -160,6 +161,24 @@ jobs:
           New-Item -ItemType Directory -Force $dest | Out-Null
           Copy-Item $pkg.FullName (Join-Path $dest $pkg.Name) -Recurse
           Write-Host "bundled Qwen4 engine: $($pkg.Name)"
+
+      # Fork: Muse Glimmer 1.5's own engine, strata-glimmer (engine/src/glimmer, component strata-glimmer, shape glimmer): one program without ggml,
+      # it reads pictures itself (no strata-vision). Built, packaged and checked by tools/packaging/glimmer/build.py and bundled like Qwen4's under
+      # engine-bundle/shapes/glimmer; nothing is downloaded for it on the user's PC but the model files from Hugging Face.
+      - name: Muse Glimmer engine (shape glimmer, CUDA 13)
+        if: env.BUNDLE_GLIMMER == 'true'
+        shell: pwsh
+        env:
+          OUT: ${{ runner.temp }}\glimmer-out
+        run: |
+          python tools/packaging/glimmer/build.py --backend cuda --variant cuda13 --platform windows-x86_64 --cuda-root $env:CUDA_DIR --jobs 3 --out $env:OUT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $pkg = Get-ChildItem $env:OUT -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'engine-component.json') } | Select-Object -First 1
+          if (-not $pkg) { throw 'The Muse Glimmer engine build made no package folder.' }
+          $dest = 'app/desktop/src-tauri/resources/engine-bundle/shapes/glimmer'
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          Copy-Item $pkg.FullName (Join-Path $dest $pkg.Name) -Recurse
+          Write-Host "bundled Muse Glimmer engine: $($pkg.Name)"
 
       # strata-inkling: Inkling-2-Mini's own engine program (engine/src/inkling2, component strata-inkling). Built in the engine's build tree,
       # packaged as the shape engine inkling2 (package_engine.py --shape: the CUDA DLLs it imports are copied in, and the OpenMP runtime

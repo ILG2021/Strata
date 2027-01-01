@@ -7,6 +7,7 @@ const SHAPE_BY_FAMILY: Record<string, string> = {
   'hy4-flash': 'hy4',
   'ling-3.2-air': 'ling32',
   'qwen4-35b-a3b': 'q4_lite',
+  'glimmer': 'glimmer',
 };
 
 /** True when `family` runs on its own shape engine (e.g. `strata-inkling` or `strata-hy4`) and that shape engine or a ready model of that family is already installed. */

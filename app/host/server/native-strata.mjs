@@ -6,11 +6,12 @@
 import { isHy4, isHy4Family, hy4VisionShard, withoutHy4Vision } from './hy4.mjs';
 import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision } from './inkling.mjs';
 import { isLing32, isLing32Family, ling32VisionShard, withoutLing32Vision } from './ling32.mjs';
+import { isGlimmer, isGlimmerFamily, glimmerVisionShard, withoutGlimmerVision } from './glimmer.mjs';
 import { isQwen4, isQwen4Family, qwen4VisionShard, withoutQwen4Vision } from './qwen4.mjs';
 
-export const isNativeStrata = config => isHy4(config) || isInkling(config) || isLing32(config) || isQwen4(config);
-export const isNativeStrataFamily = family => isHy4Family(family) || isInklingFamily(family) || isLing32Family(family) || isQwen4Family(family);
+export const isNativeStrata = config => isHy4(config) || isInkling(config) || isLing32(config) || isQwen4(config) || isGlimmer(config);
+export const isNativeStrataFamily = family => isHy4Family(family) || isInklingFamily(family) || isLing32Family(family) || isQwen4Family(family) || isGlimmerFamily(family);
 /** The picture reader file named in a native-strata run config's args, or null. */
-export const nativeStrataVisionShard = config => isQwen4(config) ? qwen4VisionShard(config) : isLing32(config) ? ling32VisionShard(config) : isInkling(config) ? inklingVisionShard(config) : hy4VisionShard(config);
+export const nativeStrataVisionShard = config => isGlimmer(config) ? glimmerVisionShard(config) : isQwen4(config) ? qwen4VisionShard(config) : isLing32(config) ? ling32VisionShard(config) : isInkling(config) ? inklingVisionShard(config) : hy4VisionShard(config);
 /** The args list without the picture reader (and what goes with it) of whichever native-strata program the config is. */
-export const withoutNativeStrataVision = (config, args) => isQwen4(config) ? withoutQwen4Vision(args) : isLing32(config) ? withoutLing32Vision(args) : isInkling(config) ? withoutInklingVision(args) : withoutHy4Vision(args);
+export const withoutNativeStrataVision = (config, args) => isGlimmer(config) ? withoutGlimmerVision(args) : isQwen4(config) ? withoutQwen4Vision(args) : isLing32(config) ? withoutLing32Vision(args) : isInkling(config) ? withoutInklingVision(args) : withoutHy4Vision(args);

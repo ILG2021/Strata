@@ -8,6 +8,7 @@ that says "this model writes XML calls" and the parser the server picks cannot d
     dsml  DeepSeek-V4's `<｜DSML｜...>` blocks
     hy4   Tencent Hy4-Flash's `<tool_calls:opensource>` / `<arg_key:opensource>` tagged tokens (serve/hy4_dialect.py translates them to the xml form)
     ling32 inclusionAI Ling-3.2-Air's `<tool_call>NAME`, `<arg_key>K</arg_key>`, `<arg_value>V</arg_value>` plain-text tags (serve/ling32_dialect.py translates them to the xml form)
+    muse  Meta Muse Glimmer's ATEM blocks, `<atem:function_calls>` around `<atem:invoke name="NAME">` (serve/muse_dialect.py reads them)
     none  the template has no tool section
     other the template documents tools in a form this module does not know
 """
@@ -19,6 +20,7 @@ _DSML = "｜DSML｜"          # the full-width bars DeepSeek's template writes
 _HY4 = "<tool_calls{}>"          # Tencent Hy4-Flash: its template builds `<tool_calls:opensource>` from this and the suffix variable
 _LING32 = ("<tool_call>{function-name}", "<arg_key>{arg-key-1}</arg_key>")     # Ling-3.2-Air: the template's own example of the call (the same spelling as GLM's)
 _INKLING2 = "<|content_invoke_tool_json|>"   # Thinking Machines Inkling-2-Mini: tool_declare<|content_xml|> + <|content_invoke_tool_json|>
+_MUSE = "<atem:function_calls>"             # Meta Muse Glimmer: ATEM calls in a `to=NAME` channel
 _XML_OPEN = re.compile(r"<function=[^>]*>")
 
 
@@ -34,6 +36,8 @@ def tool_format(source: str) -> str:
         return "ling32"
     if _INKLING2 in source or "tool_declare<|content_xml|>" in source:
         return "inkling2"
+    if _MUSE in source:
+        return "muse"
     has_call = "<tool_call>" in source
     if has_call and _XML_OPEN.search(source) and "<parameter=" in source:
         return "xml"

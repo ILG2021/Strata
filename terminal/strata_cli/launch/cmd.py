@@ -47,9 +47,11 @@ def _choice(label: str, options: tuple[str, ...]):
 
 def _effort(value: str) -> str:
     from strata_control import qwen4_family
+    if str(value).strip().lower() == "medium":               # Muse-Glimmer 1.5 only: resolve() refuses it for Qwen4-35B-A3B once the family is known
+        return "medium"
     got = qwen4_family.effort_of(value)
     if got is None:
-        raise argparse.ArgumentTypeError(f"'{value}' is not a thinking effort. Choose one of: {', '.join(qwen4_family.EFFORTS)}.")
+        raise argparse.ArgumentTypeError(f"'{value}' is not a thinking effort. Choose one of: {', '.join(qwen4_family.EFFORTS)} (Muse-Glimmer 1.5: low, medium, high, xhigh).")
     return got
 
 
@@ -164,8 +166,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--thinking", type=_choice("a thinking setting", S.THINKING_MODES), metavar="on|off",
                    help="Ling-3.2-Air only (Qwen4-35B-A3B: same as --effort high | off): whether it thinks before it answers. off (the default for Ling) answers at once; on shows its thinking as reasoning_content first. "
                         "A request can still ask the other way (enable_thinking or reasoning_effort)")
-    g.add_argument("--effort", type=_effort, metavar="off|low|high|xhigh",
-                   help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
+    g.add_argument("--effort", type=_effort, metavar="off|low|medium|high|xhigh",
+                   help="Qwen4-35B-A3B, and Muse-Glimmer 1.5 (low | medium | high | xhigh, its own default xhigh): how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
     g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
                    help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
@@ -355,7 +357,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family == "hy4-flash"):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
+    elif a.family and (s.model or a.family in ("hy4-flash", "glimmer")):         # the PR widened this to `elif a.family:` for every family; kept narrow here so other families behave as on main
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
@@ -533,6 +535,11 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         unified = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
         s.model = hy4_fit.recommend(comp.main_vram_gb, comp.ram_gb or 0, unified, s.context,
                                     s.vision not in ("off", "no"))["build"]
+    if s.family == "glimmer" and not s.model and not s.model_path:
+        from strata_control import glimmer_fit
+        cards = comp.usable_gpus
+        is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
+        s.model = glimmer_fit.recommend(comp.main_vram_gb, comp.ram_gb or 32.0, is_uma=is_uma, gpus=2 if len(cards) >= 2 else 1)
     if not (s.family and s.model) and not s.model_path:
         rec = catalog.recommendation(hw)
         if rec.get("model"):
@@ -552,6 +559,15 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     broken = _broken_nvidia_note(comp)
     if broken:
         notices.append(S.Notice("warn", broken, ""))
+    if s.effort == "medium" and s.family == S.QWEN4_FAMILY:
+        from strata_control import qwen4_family
+        raise ValueError(f"'medium' is not a thinking effort for Qwen4-35B-A3B. Choose one of: {', '.join(qwen4_family.EFFORTS)}.")
+    from strata_control import glimmer_family
+    if s.kv in glimmer_family.KV_FORMATS and s.kv not in ("fp16", "q4_0") and s.family and s.family != glimmer_family.FAMILY:
+        raise ValueError(f"--kv {s.kv} is a memory format of Muse-Glimmer 1.5 only. Leave --kv out to use this model's own default.")
+    if s.kv and s.family == glimmer_family.FAMILY and s.kv not in glimmer_family.KV_FORMATS:
+        notices.append(S.Notice("warn", f"Muse-Glimmer 1.5 has no {s.kv} memory format, so the engine chooses one.", "Formats it takes: " + ", ".join(glimmer_family.KV_FORMATS) + "."))
+        s.kv = None
     if s.family and s.model:
         if s.family == "inkling-2-mini" and s.model:
             if s.context is None:       # 128K, or the largest size that fits with one plain line saying so (owner, 2026-12-02)
@@ -591,8 +607,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
-                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
-                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
+                s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", "glimmer", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
+                if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", "glimmer", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
                     notices.append(S.Notice("warn", "The engine installed here has no picture reader, so pictures are off.",
                                             "Update the engine to read pictures, or add --vision off to silence this."))
         notices += S.check_context(s, max_fit_tokens=None)
@@ -610,6 +626,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices += S.check_access(s)
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
+    notices += S.check_glimmer(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
                              vendor=comp.engine_vendor, cards=comp.usable_gpus)

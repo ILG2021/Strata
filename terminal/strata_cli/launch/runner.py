@@ -277,9 +277,14 @@ def desc_matches(desc: dict, s: S.LaunchSettings) -> bool:
     (The graphics cards are not part of it: they go into each launch's own config, see apply_cards.)"""
     if s.context and desc.get("context") != s.context:
         return False
-    if s.family in ("ling-3.2-air", "qwen4-35b-a3b") and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
+    if s.family in ("ling-3.2-air", "qwen4-35b-a3b", "glimmer") and s.mtp in ("on", "off") and desc.get("mtp") not in (None, s.mtp):
         return False                                         # the installed config has (or lacks) the MTP sidecar the other way round: setup runs again
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
+    if s.family == "glimmer":
+        from strata_control import glimmer_family as GF
+        want_kv = str(s.kv or "").lower()
+        if want_kv in GF.KV_FORMATS and str(desc.get("kv") or GF.DEFAULT_KV).lower() != want_kv:
+            return False                                     # --kv names another Muse-Glimmer memory format than the installed one: setup runs again (it takes these, setup_args)
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         have_kv = installed_kv(desc, s.family)
         if s.family == "qwen36":
@@ -343,6 +348,48 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         else:
             args.extend([flag, value])
 
+    if s.family in ("glimmer",) or str(cfg.get("arch") or "").lower() == "muse-glimmer":
+        from strata_control import glimmer_family as GF
+        if s.context:
+            put("--ctx", str(max(4096, min(int(s.context), GF.MAX_CONTEXT))))
+        if s.parallel:
+            put("--parallel", str(max(1, min(int(s.parallel), GF.PARALLEL_MAX))))
+        if s.kv and str(s.kv).lower() in GF.KV_FORMATS:
+            put("--kv", str(s.kv).lower())
+        if s.vision in ("off", "no"):
+            cfg.pop(GF.VISION_CONFIG_KEY, None)
+            cfg.pop(GF.VISION_DEVICE_KEY, None)
+            for fl in ("--mmproj", "--vision-mode"):
+                while fl in args:
+                    i = args.index(fl)
+                    del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        elif s.vision in ("cpu", "gpu"):
+            cfg[GF.VISION_DEVICE_KEY] = s.vision
+            put("--vision-mode", s.vision)
+        if s.mtp == "off":
+            cfg.pop(GF.DRAFT_CONFIG_KEY, None)
+            while "--draft" in args:
+                i = args.index("--draft")
+                del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        drafting_word = str(s.drafting or "").strip().lower()
+        if drafting_word == "off":
+            cfg.pop(GF.DRAFT_CONFIG_KEY, None)
+            while "--draft" in args:
+                i = args.index("--draft")
+                del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        elif drafting_word in ("dflash2", "mtp", "on") and s.mtp != "off":
+            draft_cfg = cfg.get(GF.DRAFT_CONFIG_KEY)
+            model_arg = s.model_path or next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--model"), None)
+            resolved = Path(draft_cfg) if draft_cfg and Path(draft_cfg).is_file() else None
+            if resolved is None:
+                resolved = GF.dflash_sidecar(model_arg, s.data_dir)
+            if resolved and resolved.is_file():
+                cfg[GF.DRAFT_CONFIG_KEY] = str(resolved)
+                put("--draft", str(resolved))
+        if s.effort:
+            cfg["reasoning_effort"] = GF.reasoning_level(s.effort)
+        cfg["args"] = args
+        return cfg
     if s.family in ("ling-3.2-air", "qwen4-35b-a3b") or str(cfg.get("arch") or "").lower() in ("ling32", "qwen4exp_q4_lite"):     # Ling-3.2-Air and Qwen4-35B-A3B: `--ctx`, and the Vision shard (`--vision FILE`, the encoder's `--vision-device`)
         if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite" or s.family == "qwen4-35b-a3b":        # Qwen4: the .strata builds take --max-ctx and no --kv, the GGUF build --max-context and --kv (qwen4_family.KV_CHOICES)
             from strata_control import qwen4_family as _q4
@@ -472,6 +519,7 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
                  or cfg.get("exe") in ("component:strata-hy4", "component:strata-inkling")
                  or exe_low.startswith(("strata-hy4", "strata-inkling")))
     q36 = cfg.get("arch") == "qwen35moe"               # its own engine path (OWN_PATH_FAMILIES): --peer-device, not --layer-split
+    native_ep = native_ep or cfg.get("arch") == "muse-glimmer"      # Muse-Glimmer has no --layer-split either (its engine places the layers itself)
     if isinstance(gpus, dict):
         for k in ("gpu", "gpu_order", "gpu_none", "gpu_roles", "gpu_cards"):
             cfg.pop(k, None)
@@ -845,7 +893,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     is_ling32 = (cfg.get("arch") == "ling32" or cfg.get("exe") == "component:strata-ling32"
                  or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
     is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").split("/")[0] == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
-    is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4
+    is_muse = (cfg.get("arch") == "muse-glimmer" or cfg.get("exe") == "component:strata-glimmer" or exe_low.startswith("strata-glimmer") or s.family == "glimmer")
+    is_native_strata = is_inkling or is_hy4 or is_ling32 or is_qwen4 or is_muse
     drafting_off = _drafting.normalize(chosen if chosen is not None else cfg.get("drafting")) == "off"
     if is_inkling and isinstance(cfg.get("args"), list):
         if drafting_off:
@@ -873,6 +922,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 else:
                     raw_args += ["--kv", eff_kv]
                 cfg["args"] = raw_args
+    elif is_muse:
+        cfg = apply_choices(cfg, s)                          # its own words (--ctx, --kv, --mmproj, --draft FILE): the branch of apply_choices
     elif is_ling32 or is_qwen4:
         pass                                                 # no Flash-Next draft layer, no Qwen drafter: Ling-3.2-Air's and Qwen4-35B-A3B's own MTP sidecar is the config key ling32_mtp / qwen4_mtp (set below), not --mtp
     elif s.mtp == "off" or drafting_off:                     # no draft layer for this launch (serve/server.py applies "mtp": false at every start)
@@ -1391,9 +1442,11 @@ class Runner:
 
     def model_shape(self) -> str | None:
         """The model shape whose own engine runs the chosen model (a feed model of a shape other than Flash-Next's: setup's FAMILIES entry has "shape"), or None."""
-        from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
+        from strata_control import glimmer_family, hy4_family, inkling_family, ling32_family, qwen4_family
         if S.is_hy4_gguf(self.s):
             return None
+        if getattr(self.s, "family", None) == glimmer_family.FAMILY:     # Meta Muse-Glimmer 1.5 30B: its engine is strata-glimmer (shape "glimmer")
+            return glimmer_family.SHAPE
         if getattr(self.s, "family", None) == qwen4_family.FAMILY:   # Qwen Qwen4-35B-A3B: the shape engine strata-q4-lite (shape "q4_lite", a compile of the Strata engine)
             return qwen4_family.SHAPE
         if getattr(self.s, "family", None) == ling32_family.FAMILY:  # inclusionAI Ling-3.2-Air: its engine is strata-ling32 (shape "ling32")
@@ -1429,9 +1482,14 @@ class Runner:
         from strata_control import qwen4_family
         return self.s.family == qwen4_family.FAMILY
 
+    def is_glimmer(self) -> bool:
+        """The chosen model is Meta Muse-Glimmer 1.5 30B (strata-glimmer)."""
+        from strata_control import glimmer_family
+        return self.s.family == glimmer_family.FAMILY
+
     def is_native_strata_family(self) -> bool:
-        """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air or Qwen4-35B-A3B): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
-        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_qwen4()
+        """A custom native engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B or Muse-Glimmer 1.5): its own drafter and picture file, no external GGUF pack or Qwen tuner."""
+        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_qwen4() or self.is_glimmer()
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
@@ -1443,6 +1501,7 @@ class Runner:
                      or (getattr(mod, "INKLING_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "LING32_FAMILIES", None) or {}).get(self.s.family)
                      or (getattr(mod, "QWEN4_FAMILIES", None) or {}).get(self.s.family)
+                     or (getattr(mod, "GLIMMER_FAMILIES", None) or {}).get(self.s.family)
                      or {}).get("title")
             return title if isinstance(title, str) and title else None
         except Exception:                                    # noqa: BLE001
@@ -1569,6 +1628,8 @@ class Runner:
             return "no"
         if self.is_ling32():                                 # Ling-3.2-Air: `gpu` / `cpu` choose the picture encoder's device (the engine's --vision-device), `on` leaves it to the engine
             return "yes" if s.vision == "on" else s.vision
+        if self.is_glimmer():                                # `gpu` / `cpu` go to setup directly
+            return s.vision if s.vision in ("gpu", "cpu") else "yes"
         if self.is_native_strata_family():
             return "yes"
         return "yes" if s.vision == "on" else s.vision
@@ -1612,7 +1673,8 @@ class Runner:
                 desc = None
             if desc and installed_kv(desc, "qwen36") == "int8":
                 kv = "int8"
-        if kv and (not self.is_native_strata_family() or self.is_qwen4()):      # Qwen/Gyro KV formats, and Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES)
+        from strata_control import glimmer_family
+        if kv and (not self.is_native_strata_family() or self.is_qwen4() or (self.is_glimmer() and str(kv).lower() in glimmer_family.KV_FORMATS)):      # Qwen/Gyro KV formats, Qwen4's (setup validates it per build: qwen4_family.KV_CHOICES) and Glimmer's
             args += ["--kv", kv]
         elif s.kv and self.is_inkling():
             be = None
@@ -1626,7 +1688,7 @@ class Runner:
                 args += ["--kv", eff_kv]
         if self.is_inkling() and str(s.drafting or "").strip().lower() == "off":
             args += ["--drafter", "off"]
-        if self.is_inkling() and s.parallel and int(s.parallel) > 1:
+        if (self.is_inkling() or self.is_glimmer()) and s.parallel and int(s.parallel) > 1:
             args += ["--parallel", str(int(s.parallel))]     # setup plans the experts in graphics memory with room for these slots
         if self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
             try:
@@ -1646,7 +1708,7 @@ class Runner:
         mtp_word = s.mtp if resolved != "off" else "off"
         if mtp_word is None and (layer_fetch or self.layer_back()):
             mtp_word = "on"                                  # a drafter chosen again after Off: the "mtp": false that Off's "--mtp off" left goes (REAL-USE-1)
-        if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air and Qwen4-35B-A3B: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
+        if self.is_ling32() or self.is_qwen4() or self.is_glimmer():     # Ling-3.2-Air, Qwen4-35B-A3B and Muse-Glimmer: --mtp on|off is the sidecar (serve's own key, not Flash-Next's draft layer), whatever the drafting word says
             mtp_word = s.mtp
             if self.is_qwen4() and self.mac_qwen4_layer_needed():
                 mtp_word = "on"                              # a UD build on a Mac whose Metal draft layer was named: setup fetches MTP.strata and converts it
@@ -1654,8 +1716,10 @@ class Runner:
             args += ["--ple", str(s.ple)]                    # setup's PLE table choice (q4 | q8); nothing said: the fit rule (strata_control/qwen4_fit.py)
         if self.is_qwen4() and s.loop:
             args += ["--loop", str(s.loop)]                  # setup's Loop choice (on fetches the 0.15 GB file; off is the default)
-        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4()):
+        if mtp_word in ("on", "off") and (fam in modelstate.HELPER_FAMILIES or self.is_ling32() or self.is_qwen4() or self.is_glimmer()):
             args += ["--mtp", mtp_word]                      # round 8, N3: "--mtp off" never reached setup, which then fetched the 5.2 GB draft layer
+        if self.is_glimmer() and s.effort:
+            args += ["--effort", str(s.effort)]
         if resolved == "dflash2" and fam in modelstate.HELPER_FAMILIES and mtp_word != "off":
             args += ["--drafter", "dflash2"]                 # one drafter per run: a new install fetches DFlash2's pack (below), not the MTP layer
         data = s.data_dir or self.existing_data_dir()
@@ -2169,6 +2233,8 @@ class Runner:
         try:
             from strata_control import intel_app
             s = self.s
+            if self.is_glimmer():                            # NVIDIA only in this fork (glimmer_family.SHIPPED_BACKENDS)
+                return False
             fd = self.catalog.tables()[1].get(s.family or "", {})
             kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4()} if self.is_native_strata_family() else fd)
             return bool(intel_app.route_here(kind, model=str(s.model) if kind == "qwen" else None, family=str(s.family) if kind == "qwen" else None))
@@ -3758,6 +3824,9 @@ class Runner:
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
+        if self.is_glimmer():
+            off = self.s.mtp == "off" or str(self.s.drafting or "").strip().lower() == "off"
+            return "Drafting: off" if off else "Drafting: DFlash-2 (where the memory plan has room for it; --mtp off turns it off)"
         if self.is_ling32() or self.is_qwen4():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if S.is_hy4_gguf(self.s):

@@ -47,6 +47,23 @@ Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster
 </details>
 
 <details>
+<summary><b>Muse Glimmer 1.5 30B</b></summary>
+
+| Provider | Choices |
+| --- | --- |
+| **ISTA-DASLab · recommended** | GSQ-RCO IQ2\_XS (11.0 GB), IQ2\_S (11.8 GB), IQ3\_XXS (12.6 GB), IQ3\_S (13.4 GB) |
+| **Unsloth** | NVFP4, UD-Q4\_K\_XL, UD-IQ4\_XS, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0, BF16 |
+| **Meta** | INT4-Q4\_K |
+
+NVIDIA on Windows only in this fork. Every file comes from Hugging Face, pinned by size and SHA-256.
+
+```sh
+strata launch --family glimmer --model GSQ-RCO-IQ2_XS --yes --no-tui
+```
+
+</details>
+
+<details>
 <summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
 
 | Provider | Choices |
