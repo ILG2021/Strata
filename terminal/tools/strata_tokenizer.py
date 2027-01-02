@@ -210,7 +210,13 @@ class Tokenizer:
         # model was trained with, so both are checked here rather than discovered as a bad answer later.
         self.ranks: dict[tuple[str, str], int] = {}
         ids_get = self.ids.get
-        for i, m in enumerate(merges):
+        # merges.txt is read with split("\n"): a file that ends its last line with a newline (strata-glimmer
+        # --export-tokenizer writes one) gives an empty entry after the last merge.  Only the end is trimmed: an empty
+        # entry between two merges is still refused below.
+        n_merges = len(merges)
+        while n_merges and not merges[n_merges - 1]:
+            n_merges -= 1
+        for i, m in enumerate(merges[:n_merges]):
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))

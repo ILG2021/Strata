@@ -395,6 +395,29 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class MergesFile(unittest.TestCase):
+    """merges.txt as the server reads it: read_text().split("\n")."""
+    TOKENS = ["a", "b", "c", "ab", "abc"]
+
+    def test_a_newline_at_the_end_changes_nothing(self):
+        # strata-glimmer --export-tokenizer ends every line, the last one too: "merge 439802 is not a pair: ''"
+        want = ST.Tokenizer(self.TOKENS, "a b\nab c".split("\n"), None, "llama4")
+        for text in ("a b\nab c\n", "a b\nab c\n\n"):
+            with self.subTest(text):
+                got = ST.Tokenizer(self.TOKENS, text.split("\n"), None, "llama4")
+                self.assertEqual(got.ranks, want.ranks)
+                self.assertEqual(got.encode("abc"), [4])
+
+    def test_an_empty_file_has_no_merges(self):
+        self.assertEqual(ST.Tokenizer(self.TOKENS, "".split("\n")).ranks, {})
+
+    def test_an_empty_or_broken_line_inside_is_still_refused(self):
+        for text in ("a b\n\nab c\n", "a b\nabc\n", "\na b"):
+            with self.subTest(text):
+                with self.assertRaisesRegex(ValueError, "is not a pair"):
+                    ST.Tokenizer(self.TOKENS, text.split("\n"))
+
+
 class PreTokenizerType(unittest.TestCase):
     """P4 (Qwen4 prep): an unknown tokenizer.ggml.pre is refused, never split with another model's rule.  The types that were
     accepted before (qwen35, an empty one, anything starting with deepseek) still build and split exactly as they did."""
